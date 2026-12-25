@@ -286,6 +286,13 @@ impl ChunkTracker {
         }
     }
 
+    /// Whether a chunk of a piece has been received and written (mark_chunk_downloaded).
+    pub(crate) fn is_chunk_downloaded(&self, piece: ValidPieceIndex, chunk_index: u32) -> bool {
+        let r = self.lengths.chunk_range(piece);
+        let i = r.start + chunk_index as usize;
+        i < r.end && self.chunk_status.get(i).map(|b| *b).unwrap_or(false)
+    }
+
     pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {
         self.have
             .as_slice()

@@ -91,7 +91,7 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
-    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
+    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker, WantChunk},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -1719,6 +1719,19 @@ impl PeerHandler {
                 }
 
                 aframe!(self.wait_for_request_slot()).await;
+
+                // The piece may have been stolen, completed or released while we waited for
+                // a slot; the chunk may already be written. Asked right before sending.
+                match self
+                    .state
+                    .lock_write("wants_chunk")
+                    .get_pieces_mut()?
+                    .wants_chunk(next, chunk.chunk_index, handle)
+                {
+                    WantChunk::Request => {}
+                    WantChunk::Skip => continue,
+                    WantChunk::Stop => break,
+                }
 
                 match self
                     .state

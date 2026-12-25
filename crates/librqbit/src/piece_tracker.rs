@@ -45,6 +45,17 @@ pub enum AcquireResult {
     NoneAvailable,
 }
 
+/// What a requester should do with the next chunk of a piece it is fetching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WantChunk {
+    /// Request it.
+    Request,
+    /// Already written (or, with helpers, asked by another contributor): go to the next one.
+    Skip,
+    /// The piece is not ours to fetch any more: stop requesting its chunks.
+    Stop,
+}
+
 /// Parameters for acquiring a piece.
 pub struct AcquireRequest<'a, I, P, S>
 where
@@ -218,6 +229,26 @@ impl PieceTracker {
     }
 
     // === PIECE COMPLETION ===
+
+    /// Asked by a peer's requester right before it requests one chunk of a piece it acquired.
+    ///
+    /// `Stop`: the piece is no longer this peer's to fetch (stolen, completed, released), so
+    /// the rest of its chunks must not be requested. `Skip`: the chunk is already written.
+    pub fn wants_chunk(
+        &mut self,
+        piece: ValidPieceIndex,
+        chunk_index: u32,
+        peer: PeerHandle,
+    ) -> WantChunk {
+        match self.inflight.get(&piece) {
+            Some(info) if info.peer == peer => {}
+            _ => return WantChunk::Stop,
+        }
+        if self.chunks.is_chunk_downloaded(piece, chunk_index) {
+            return WantChunk::Skip;
+        }
+        WantChunk::Request
+    }
 
     /// Remove piece from inflight tracking (e.g., after all chunks received).
     ///
@@ -800,5 +831,49 @@ mod tests {
             }
             _ => panic!("Expected Stolen, got {:?}", result),
         }
+    }
+
+    #[test]
+    fn test_wants_chunk_stops_once_the_piece_is_not_ours() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(5));
+        let file_infos = make_test_file_infos(5);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let p0 = match tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        }) {
+            AcquireResult::Reserved(p) => p,
+            r => panic!("Expected Reserved, got {r:?}"),
+        };
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(1)), WantChunk::Request);
+        // Not the owner: stop.
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(2)), WantChunk::Stop);
+        // A piece nobody holds: stop.
+        let p3 = tracker.chunks().get_lengths().validate_piece_index(3).unwrap();
+        assert_eq!(tracker.wants_chunk(p3, 0, peer(1)), WantChunk::Stop);
+        // After a steal the old owner stops.
+        std::thread::sleep(Duration::from_millis(5));
+        let r = tracker.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: Some(Duration::from_millis(1)),
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |p| p == p0,
+            can_steal: |_| true,
+        });
+        assert!(matches!(r, AcquireResult::Stolen { piece, .. } if piece == p0), "{r:?}");
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(1)), WantChunk::Stop);
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(2)), WantChunk::Request);
+        // A written chunk is skipped.
+        let data = vec![0u8; 16384];
+        let r = tracker.mark_chunk_downloaded(&Piece::from_data(0, 0, &data[..]));
+        assert!(matches!(r, Some(ChunkMarkingResult::Completed)));
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(2)), WantChunk::Skip);
     }
 }
