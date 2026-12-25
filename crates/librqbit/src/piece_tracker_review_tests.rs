@@ -132,3 +132,26 @@ fn b1_hash_ok_drops_an_inflight_entry() {
     assert!(t.get_inflight(p0).is_none());
     assert!(!t.rewalk.contains(&p0));
 }
+
+/// R4 (S1). A hash check that ends without a verdict (an I/O error) gives the piece back: it
+/// leaves `hashing` and is queued again, so a waiting reader's piece is fetched.
+#[test]
+fn r4_hashing_without_a_verdict_requeues() {
+    let (mut t, fi) = tracker(1);
+    let p0 = p(&t, 0);
+    assert!(matches!(
+        acquire(&mut t, &fi, peer(1), &[]),
+        AcquireResult::Reserved(_)
+    ));
+    for c in 0..4 {
+        let _ = write_by(&mut t, 0, c, peer(1));
+    }
+    assert!(t.take_inflight(p0).is_some());
+    t.abort_hashing(p0);
+    assert!(!t.is_hashing(p0));
+    let r = acquire_p(&mut t, &fi, peer(2), vec![p0], &[p0], None);
+    assert!(matches!(r, AcquireResult::Reserved(x) if x == p0), "{r:?}");
+    // Once is enough: aborting a piece not being hashed does nothing.
+    t.abort_hashing(p0);
+    assert!(t.get_inflight(p0).is_some());
+}

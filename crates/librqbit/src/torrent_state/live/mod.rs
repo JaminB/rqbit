@@ -2027,6 +2027,30 @@ impl PeerHandler {
                 Some(t) => t,
                 None => return Ok(()),
             };
+
+            // From here the piece is in `hashing`: every exit without a verdict (an error below)
+            // gives it back, queued again, so no reader waits on a piece nobody fetches.
+            struct Verdict<'a> {
+                state: &'a TorrentStateLive,
+                piece: ValidPieceIndex,
+                given: bool,
+            }
+            impl Drop for Verdict<'_> {
+                fn drop(&mut self) {
+                    if self.given {
+                        return;
+                    }
+                    if let Ok(p) = self.state.lock_write("abort_hashing").get_pieces_mut() {
+                        p.abort_hashing(self.piece);
+                    }
+                    self.state.new_pieces_notify.notify_waiters();
+                }
+            }
+            let mut verdict = Verdict {
+                state,
+                piece: chunk_info.piece_index,
+                given: false,
+            };
             let full_piece_download_time = taken.elapsed;
 
             // The other contributors' requests for this piece are not needed any more.
@@ -2057,6 +2081,7 @@ impl PeerHandler {
                         g.get_pieces_mut()?
                             .mark_piece_hash_ok(chunk_info.piece_index);
                     }
+                    verdict.given = true;
 
                     // Global piece counters.
                     let piece_len = state.lengths.piece_length(chunk_info.piece_index) as u64;
@@ -2105,6 +2130,7 @@ impl PeerHandler {
                         .lock_write("mark_piece_broken")
                         .get_pieces_mut()?
                         .mark_shared_piece_hash_failed(chunk_info.piece_index);
+                    verdict.given = true;
                     state.new_pieces_notify.notify_waiters();
                 }
                 false => {
@@ -2118,6 +2144,7 @@ impl PeerHandler {
                         .lock_write("mark_piece_broken")
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
+                    verdict.given = true;
                     state.new_pieces_notify.notify_waiters();
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }
