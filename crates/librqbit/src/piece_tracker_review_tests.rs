@@ -193,28 +193,6 @@ fn r3_a_choke_makes_all_its_asks_re_askable() {
     assert_eq!(t.wants_chunk(p0, 0, o, false), WantChunk::Request);
 }
 
-/// S2. A request the peer's own queue refused (an entry from before) is not recorded as asked.
-#[test]
-fn s2_a_refused_request_is_not_recorded_as_asked() {
-    let (mut t, fi) = tracker(3);
-    let p0 = p(&t, 0);
-    assert!(matches!(
-        acquire(&mut t, &fi, peer(1), &[]),
-        AcquireResult::Reserved(_)
-    ));
-    assert_eq!(t.wants_chunk(p0, 2, peer(1), false), WantChunk::Request);
-    t.unask(p0, 2, peer(1));
-    assert!(!t.get_inflight(p0).unwrap().is_asked(2));
-    // Only the peer's own ask is undone.
-    assert!(matches!(
-        acquire(&mut t, &fi, peer(2), &[p0]),
-        AcquireResult::Helping(_)
-    ));
-    assert_eq!(t.wants_chunk(p0, 3, peer(2), false), WantChunk::Request);
-    t.unask(p0, 3, peer(1));
-    assert!(t.get_inflight(p0).unwrap().is_asked(3));
-}
-
 /// S2, the steal case. A helper that steals the piece asks again the chunks it asked as a helper
 /// (its own queue decides whether they are still outstanding).
 #[test]
@@ -440,7 +418,8 @@ fn s3_stale_asks_let_a_finished_walker_back_in() {
     assert!(matches!(acquire(&mut t, &fi, g, &[p0]), AcquireResult::Helping(x) if x == p0));
     assert_eq!(t.wants_chunk(p0, 3, g, true), WantChunk::Request);
     t.walk_ended(p0, g);
-    t.unask(p0, 3, g);
+    // g's ask is forgotten (say it choked): an unasked chunk again.
+    t.inflight.get_mut(&p0).unwrap().asked[3] = None;
     t.rewalk.clear();
     let r = acquire(&mut t, &fi, o, &[p0]);
     assert!(

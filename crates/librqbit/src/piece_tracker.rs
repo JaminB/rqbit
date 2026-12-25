@@ -76,7 +76,8 @@ impl Contributor {
 /// several walkers split such chunks and a stalled walker does not take them all over at once
 /// (each stalled asker would cost [`HELPER_IDLE`] in turn).
 fn takeover_share(chunks: u32) -> u32 {
-    chunks.div_ceil(MAX_HELPERS as u32 + 1).max(1)
+    let walkers = u32::try_from(MAX_HELPERS).unwrap_or(u32::MAX - 1) + 1;
+    chunks.div_ceil(walkers).max(1)
 }
 
 /// Tracks a piece currently being downloaded.
@@ -748,17 +749,6 @@ impl PieceTracker {
             None => info.remember(Contributor::walker(peer)),
         }
         info.shared = true;
-    }
-
-    /// The peer's request for the chunk did not go out (its own queue refused it): it is not
-    /// recorded as asked by it.
-    pub fn unask(&mut self, piece: ValidPieceIndex, chunk_index: u32, peer: PeerHandle) {
-        if let Some(info) = self.inflight.get_mut(&piece)
-            && let Some(a) = info.asked.get_mut(chunk_index as usize)
-            && *a == Some(peer)
-        {
-            *a = None;
-        }
     }
 
     /// The hash check of a piece ended without a verdict (an error): give the piece back.
