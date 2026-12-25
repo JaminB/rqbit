@@ -278,6 +278,11 @@ impl PieceTracker {
         }
     }
 
+    /// The piece's chunks are all in and its hash is being checked.
+    pub fn is_hashing(&self, piece: ValidPieceIndex) -> bool {
+        self.hashing.contains(&piece)
+    }
+
     /// Read-only access to the underlying ChunkTracker.
     pub fn chunks(&self) -> &ChunkTracker {
         &self.chunks
@@ -407,7 +412,8 @@ impl PieceTracker {
             .collect();
 
         for piece in queued {
-            if (req.peer_has_piece)(piece) {
+            // A piece being hashed is not handed out again (it may be queued by a re-selection).
+            if (req.peer_has_piece)(piece) && !self.hashing.contains(&piece) {
                 return self.reserve_piece(piece, req.peer);
             }
         }
@@ -563,6 +569,9 @@ impl PieceTracker {
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
         self.hashing.remove(&piece);
+        // A verified piece is never in flight, whatever reserved it meanwhile.
+        self.inflight.remove(&piece);
+        self.rewalk.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
@@ -731,7 +740,12 @@ impl PieceTracker {
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
-        self.chunks.update_only_files(file_infos, new_only_files)
+        let r = self.chunks.update_only_files(file_infos, new_only_files)?;
+        // A piece being hashed is not queued again: its verdict decides (a failure requeues it).
+        for &piece in &self.hashing {
+            self.chunks.reserve_needed_piece(piece);
+        }
+        Ok(r)
     }
 
     /// Update per-file have bytes when a piece completes. Returns remaining bytes for the file.
@@ -750,6 +764,10 @@ impl PieceTracker {
         self.chunks.get_have_pieces_mut().flush(flush_async)
     }
 }
+
+#[cfg(test)]
+#[path = "piece_tracker_review_tests.rs"]
+mod review_tests;
 
 #[cfg(test)]
 mod tests {

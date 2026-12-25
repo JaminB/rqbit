@@ -1922,34 +1922,56 @@ impl PeerHandler {
             // So that by the time we are done writing AND if it was the last piece,
             // we can actually checksum etc.
             // Otherwise it might get into some weird state.
-            let ppl_guard = {
-                let g = state.lock_read("check_steal");
-
-                // Checked before taking the per-piece read lock: once a piece is complete its
-                // completer waits for the write lock (below), and a new reader must not queue
-                // behind it while holding the state lock.
-                match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
-                    Some(inflight) if inflight.is_contributor(addr) => {}
+            // Ours to write: in flight with us as owner or contributor, and neither have nor
+            // being hashed (a re-selection may have queued and handed out a piece meanwhile).
+            let ours = |g: &TorrentStateLocked| -> crate::Result<bool> {
+                let pieces = g.get_pieces()?;
+                let p = chunk_info.piece_index;
+                if pieces.chunks().is_piece_have(p) || pieces.is_hashing(p) {
+                    debug!("piece {} is have or being hashed, ignoring", p);
+                    return Ok(false);
+                }
+                Ok(match pieces.get_inflight(p) {
+                    Some(inflight) if inflight.is_contributor(addr) => true,
                     Some(inflight) => {
                         debug!(
                             "in-flight piece {} was stolen by {}, ignoring",
-                            chunk_info.piece_index, inflight.peer
+                            p, inflight.peer
                         );
-                        return Ok(());
+                        false
                     }
                     None => {
                         debug!(
                             "in-flight piece {} not found. it was probably completed by someone else",
-                            chunk_info.piece_index
+                            p
                         );
+                        false
+                    }
+                })
+            };
+            let piece_lock = state.per_piece_locks.get(piece.index as usize);
+            // The per-piece read lock is never waited for under the state lock: a completer may
+            // be queued for the write lock (to hash), and a reader queued behind it while holding
+            // the state lock would block every state writer, among them a helper that holds the
+            // piece read lock and wants the state write lock: a three-way deadlock. So try_read
+            // under the state lock; if that fails, wait for the piece lock alone, then check again.
+            let ppl_guard = {
+                let g = state.lock_read("check_steal");
+                if !ours(&g)? {
+                    return Ok(());
+                }
+                piece_lock.map(|l| l.try_read())
+            };
+            let ppl_guard = match ppl_guard {
+                Some(None) => {
+                    let guard = piece_lock.map(|l| l.read());
+                    if !ours(&state.lock_read("check_steal_again"))? {
                         return Ok(());
                     }
-                };
-
-                state
-                    .per_piece_locks
-                    .get(piece.index as usize)
-                    .map(|l| l.read())
+                    guard
+                }
+                Some(Some(guard)) => Some(guard),
+                None => None,
             };
 
             // While we hold per piece lock, noone can steal it.
