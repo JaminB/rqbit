@@ -26,7 +26,7 @@ use crate::{
 
 /// At most this many helpers WALK a piece a reader waits on at the same time (count against
 /// the cap); helpers whose walk ended do not.
-pub const MAX_HELPERS: usize = 3;
+pub const MAX_HELPERS: usize = 6;
 
 /// At most this many non-owner contributors are remembered per in-flight piece. When full, the
 /// oldest whose walk ended is forgotten (its late chunks are then dropped as "not ours").
