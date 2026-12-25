@@ -420,6 +420,12 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                                     continue;
                                 }
                             }
+                            if tpm.delay_per_chunk > 0 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    100 * u64::from(tpm.delay_per_chunk),
+                                ))
+                                .await;
+                            }
                             use rand::RngExt;
                             if rand::rng().random_bool(tpm.disconnect_probability()) {
                                 return Err(Error::TestDisconnect);

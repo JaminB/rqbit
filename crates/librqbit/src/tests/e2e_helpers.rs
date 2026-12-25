@@ -31,6 +31,7 @@ fn test_peer_id(meta: &TestPeerMetadata) -> Id20 {
     id.0[14] = meta.server_id;
     id.0[13] = meta.max_random_sleep_ms;
     id.0[12] = meta.stall_after_chunks;
+    id.0[11] = meta.delay_per_chunk;
     id
 }
 
@@ -64,9 +65,9 @@ async fn seeder(
                     paused: false,
                     output_folder: Some(dir.to_str().unwrap().to_owned()),
                     overwrite: true,
-                    // A stalled seeder still sends keep-alives, so it is not dropped for silence.
+                    // A silent client (its window full at a stalled seeder) is not dropped.
                     peer_opts: Some(crate::PeerConnectionOptions {
-                        keep_alive_interval: Some(Duration::from_secs(1)),
+                        read_write_timeout: Some(Duration::from_secs(60)),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -104,6 +105,7 @@ async fn e2e_helper_on_waited_piece() -> anyhow::Result<()> {
         server_id: 0, // even: no injected disconnects or bad data
         max_random_sleep_ms: 255,
         stall_after_chunks: 0,
+        delay_per_chunk: 0,
     };
     let (_slow, slow_addr) = seeder(files.path(), &bytes, 16031, slow_meta).await?;
     let (_good, good_addr) = seeder(files.path(), &bytes, 16032, TestPeerMetadata::good()).await?;
@@ -147,7 +149,7 @@ async fn e2e_helper_on_waited_piece() -> anyhow::Result<()> {
         .unwrap();
     timeout(Duration::from_secs(10), async {
         loop {
-            let held = handle.inflight_holder(p0.get()).map(|(peer, _, _)| peer);
+            let held = handle.inflight_holder(p0.get()).map(|h| h.owner);
             if held == Some(slow_addr) {
                 break;
             }
@@ -196,12 +198,19 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
         server_id: 0,
         max_random_sleep_ms: 0,
         stall_after_chunks: n,
+        delay_per_chunk: 0,
     };
     let (_o, owner) = seeder(files.path(), &bytes, 16041, stall(8)).await?;
     let mut helpers = Vec::new();
     let mut keep = Vec::new();
     for (i, port) in [16042u16, 16043, 16044].into_iter().enumerate() {
-        let (s, a) = seeder(files.path(), &bytes, port, stall(2 + u8::try_from(i).unwrap())).await?;
+        let (s, a) = seeder(
+            files.path(),
+            &bytes,
+            port,
+            stall(2 + u8::try_from(i).unwrap()),
+        )
+        .await?;
         keep.push(s);
         helpers.push(a);
     }
@@ -224,6 +233,12 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
             Some(crate::AddTorrentOptions {
                 paused: false,
                 initial_peers: Some(vec![owner]),
+                // A stalled peer stays connected (live peers send keep-alives only every 120 s,
+                // the read timeout is 10 s: without this the owner would be dropped).
+                peer_opts: Some(crate::PeerConnectionOptions {
+                    read_write_timeout: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
         )
@@ -247,18 +262,20 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
             .and_then(|p| p.get_inflight(p0).map(f))
             .unwrap_or(false)
     };
-    let wait = |what: &'static str, f: Box<dyn Fn(&crate::piece_tracker::InflightPiece) -> bool + Send>| {
-        let state = &state;
-        async move {
-            timeout(Duration::from_secs(10), async {
-                while !state(&*f) {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .with_context(|| format!("timed out waiting: {what}"))
-        }
-    };
+    let wait =
+        |what: &'static str,
+         f: Box<dyn Fn(&crate::piece_tracker::InflightPiece) -> bool + Send>| {
+            let state = &state;
+            async move {
+                timeout(Duration::from_secs(10), async {
+                    while !state(&*f) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .with_context(|| format!("timed out waiting: {what}"))
+            }
+        };
     wait("owner holds piece 0", Box::new(move |i| i.peer == owner)).await?;
     for (k, h) in helpers.iter().copied().enumerate() {
         live.add_peer_if_not_seen(h)?;
@@ -269,7 +286,10 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
         )
         .await?;
     }
-    assert!(!reader.is_finished(), "the stalled peers should not complete the piece");
+    assert!(
+        !reader.is_finished(),
+        "the stalled peers should not complete the piece"
+    );
     let t0 = Instant::now();
     live.add_peer_if_not_seen(good)?;
     let buf = timeout(Duration::from_secs(10), reader)
@@ -282,5 +302,132 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(60), e2e_later_peer_completes_a_stalled_piece()).await?
+    timeout(
+        Duration::from_secs(60),
+        e2e_later_peer_completes_a_stalled_piece(),
+    )
+    .await?
+}
+
+async fn wait(
+    handle: &crate::ManagedTorrent,
+    what: &'static str,
+    f: &dyn Fn(&crate::InflightHolder) -> bool,
+) -> anyhow::Result<()> {
+    timeout(Duration::from_secs(10), async {
+        while !handle.inflight_holder(0).is_some_and(|h| f(&h)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("timed out waiting: {what}"))
+}
+
+// A walking slot is held by delivery: the owner stalls mid-piece and three helpers are slow but
+// alive (one chunk per 6 s, slower than HELPER_IDLE). A fast peer that comes later must take an
+// idle walker's slot and finish the piece within about HELPER_IDLE plus a retry.
+async fn e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
+    setup_test_logging();
+    let files = create_default_random_dir_with_torrents(1, PIECE as usize, Some("test_e2e_slow"));
+    let torrent = create_torrent(
+        files.path(),
+        CreateTorrentOptions {
+            name: None,
+            piece_length: Some(PIECE),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let bytes = torrent.as_bytes()?;
+    let orig = std::fs::read(files.path().join("0.data")).unwrap();
+    let meta = |stall: u8, delay: u8| TestPeerMetadata {
+        server_id: 0,
+        max_random_sleep_ms: 0,
+        stall_after_chunks: stall,
+        delay_per_chunk: delay,
+    };
+    let (_o, owner) = seeder(files.path(), &bytes, 16051, meta(8, 0)).await?;
+    let mut keep = Vec::new();
+    let mut helpers = Vec::new();
+    for port in [16052u16, 16053, 16054] {
+        let (s, a) = seeder(files.path(), &bytes, port, meta(0, 60)).await?;
+        keep.push(s);
+        helpers.push(a);
+    }
+    let (_g, fast) = seeder(files.path(), &bytes, 16055, TestPeerMetadata::good()).await?;
+
+    let client_dir = TempDir::with_prefix("test_e2e_slow_client")?;
+    let client = Session::new_with_opts(
+        client_dir.path().into(),
+        crate::SessionOptions {
+            dht: None,
+            persistence: None,
+            peer_id: Some(TestPeerMetadata::good().as_peer_id()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = client
+        .add_torrent(
+            AddTorrent::from_bytes(bytes.clone()),
+            Some(crate::AddTorrentOptions {
+                paused: false,
+                initial_peers: Some(vec![owner]),
+                // A window much smaller than the piece's 64 chunks, as a 4 MiB piece (256
+                // chunks) is to the default 128: a slow walker stays blocked on its own
+                // requests, walking, instead of ending its walk at once.
+                // The stalled owner stays connected, as above.
+                peer_opts: Some(crate::PeerConnectionOptions {
+                    max_request_window: Some(8),
+                    read_write_timeout: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    handle.wait_until_initialized().await?;
+    let mut stream = handle.clone().stream(0).await?;
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; PIECE as usize];
+        stream.read_exact(&mut buf).await.map(|_| buf)
+    });
+    let live = handle.live().context("not live")?;
+    wait(&handle, "owner holds piece 0 and stalled", &|h| {
+        h.owner == owner && h.owner_delivered == 8
+    })
+    .await?;
+    for (k, h) in helpers.iter().copied().enumerate() {
+        live.add_peer_if_not_seen(h)?;
+        wait(&handle, "helper walking", &|x| x.walkers.len() == k + 1).await?;
+    }
+    // Let every slow helper deliver at least once: they are alive, not stalled.
+    wait(&handle, "each helper delivered", &|x| {
+        x.walkers.len() == 3 && x.walkers.iter().all(|w| w.2 >= 1)
+    })
+    .await?;
+    assert!(!reader.is_finished());
+    let t0 = Instant::now();
+    live.add_peer_if_not_seen(fast)?;
+    let buf = timeout(Duration::from_secs(20), reader)
+        .await
+        .context("the fast peer did not finish the piece")???;
+    let took = t0.elapsed();
+    info!(?took, "piece finished after the fast peer came");
+    assert!(buf[..] == orig[..], "piece 0 differs");
+    let bound = crate::piece_tracker::HELPER_IDLE + Duration::from_millis(1500);
+    assert!(took < bound, "took {took:?}, want < {bound:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
+    timeout(
+        Duration::from_secs(60),
+        e2e_fast_peer_displaces_slow_walkers(),
+    )
+    .await?
 }

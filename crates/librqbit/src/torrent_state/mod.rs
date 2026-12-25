@@ -212,6 +212,23 @@ pub struct ManagedTorrent {
     pub(crate) locked: RwLock<ManagedTorrentLocked>,
 }
 
+/// [`ManagedTorrent::inflight_holder`]: who fetches an in-flight piece.
+#[derive(Debug, Clone)]
+pub struct InflightHolder {
+    /// The owning peer.
+    pub owner: SocketAddr,
+    /// Since it got the piece.
+    pub held: Duration,
+    /// Since the owner last wrote a chunk of it (since it got it if none).
+    pub owner_idle: Duration,
+    /// Chunks of it the owner wrote.
+    pub owner_delivered: u32,
+    /// Helpers walking it now: address, time since its last chunk of it (or walk start), chunks.
+    pub walkers: Vec<(SocketAddr, Duration, u32)>,
+    /// Remembered non-owner contributors (walking or not).
+    pub contributors: usize,
+}
+
 impl ManagedTorrent {
     pub fn id(&self) -> TorrentId {
         self.shared.id
@@ -286,15 +303,26 @@ impl ManagedTorrent {
         }
     }
 
-    /// Who fetches `piece` right now and for how long: the owning peer's address and the time
-    /// since it got the piece, with the number of helpers walking it now. None when the torrent is not
-    /// live or the piece is not in flight (have, queued, being hashed or not selected).
-    pub fn inflight_holder(&self, piece: u32) -> Option<(SocketAddr, Duration, usize)> {
+    /// Who fetches `piece` right now. None when the torrent is not live or the piece is not in
+    /// flight (have, queued, being hashed or not selected).
+    pub fn inflight_holder(&self, piece: u32) -> Option<InflightHolder> {
         let live = self.live()?;
         let piece = live.lengths.validate_piece_index(piece)?;
         let g = live.lock_read("inflight_holder");
         let info = g.get_pieces().ok()?.get_inflight(piece)?;
-        Some((info.peer, info.started.elapsed(), info.walking()))
+        Some(InflightHolder {
+            owner: info.peer,
+            held: info.started.elapsed(),
+            owner_idle: info.owner_last_chunk_at.elapsed(),
+            owner_delivered: info.owner_delivered,
+            walkers: info
+                .contributors
+                .iter()
+                .filter(|c| c.walking)
+                .map(|c| (c.peer, c.last_chunk_at.elapsed(), c.delivered))
+                .collect(),
+            contributors: info.contributors.len(),
+        })
     }
 
     // Get live torrent but wait a bit until it's initialized if it is

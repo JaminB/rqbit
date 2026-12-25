@@ -100,6 +100,7 @@ async fn _test_e2e_download(mode: ListenerMode, drop_checks: &DropChecks) {
                     server_id: i,
                     max_random_sleep_ms: rand::rng().random_range(0u8..16),
                     stall_after_chunks: 0,
+                    delay_per_chunk: 0,
                 }
                 .as_peer_id();
                 let listen_port = 15100u16 + i as u16;

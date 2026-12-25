@@ -32,6 +32,11 @@ pub const MAX_HELPERS: usize = 3;
 /// oldest whose walk ended is forgotten (its late chunks are then dropped as "not ours").
 pub const MAX_CONTRIBUTORS: usize = 16;
 
+/// A walker of a waited piece that wrote none of its chunks for this long holds its walking slot
+/// no more: a peer asking to help may take it. An owner idle this long has its asked chunks
+/// re-askable by walkers. Compared only when a peer asks (no timer).
+pub const HELPER_IDLE: Duration = Duration::from_secs(3);
+
 /// A non-owner peer that helped (or helps) fetch an in-flight piece.
 #[derive(Debug, Clone)]
 pub struct Contributor {
@@ -41,6 +46,22 @@ pub struct Contributor {
     /// The piece's written-chunk count when its last walk ended: it may walk again only once
     /// more chunks were written since (so a peer cannot loop on a piece that makes no progress).
     ended_at_written: u32,
+    /// When it last wrote a chunk of this piece first (its walk start if it wrote none since).
+    pub last_chunk_at: Instant,
+    /// Chunks of this piece it wrote first.
+    pub delivered: u32,
+}
+
+impl Contributor {
+    fn walker(peer: PeerHandle) -> Self {
+        Self {
+            peer,
+            walking: true,
+            ended_at_written: 0,
+            last_chunk_at: Instant::now(),
+            delivered: 0,
+        }
+    }
 }
 
 /// Tracks a piece currently being downloaded.
@@ -55,11 +76,16 @@ pub struct InflightPiece {
     pub contributors: Vec<Contributor>,
     /// A helper joined at some point: the data may come from more than one peer.
     pub shared: bool,
-    /// Chunks a contributor has requested (lazily sized; empty = none). Keeps the walkers'
-    /// requests disjoint; reset when a contributor leaves, as its requests will not come.
-    asked: Vec<bool>,
+    /// Who asked for each chunk (lazily sized; None = nobody). Keeps the walkers' requests
+    /// disjoint; a peer's entries are forgotten when its requests will not come (it died, was
+    /// stolen from, displaced, or choked us), and an idle owner's are not honoured.
+    asked: Vec<Option<PeerHandle>>,
     /// Chunks of this piece written while it was in flight (only grows).
     written: u32,
+    /// When the owner last wrote a chunk of this piece first (when it got the piece if none).
+    pub owner_last_chunk_at: Instant,
+    /// Chunks of this piece the owner wrote first.
+    pub owner_delivered: u32,
 }
 
 impl InflightPiece {
@@ -71,7 +97,21 @@ impl InflightPiece {
             shared: false,
             asked: Vec::new(),
             written: 0,
+            owner_last_chunk_at: Instant::now(),
+            owner_delivered: 0,
         }
+    }
+
+    /// The owner wrote nothing of this piece for [`HELPER_IDLE`].
+    pub fn owner_idle(&self) -> bool {
+        self.owner_last_chunk_at.elapsed() > HELPER_IDLE
+    }
+
+    /// Hand the piece to a new owner (steal or promotion): its idle clock starts now.
+    fn set_owner(&mut self, peer: PeerHandle, delivered: u32) {
+        self.peer = peer;
+        self.owner_last_chunk_at = Instant::now();
+        self.owner_delivered = delivered;
     }
 
     /// The owner or a remembered contributor: may write a received chunk of this piece.
@@ -80,7 +120,11 @@ impl InflightPiece {
     }
 
     fn may_walk(&self, peer: PeerHandle) -> bool {
-        self.peer == peer || self.contributors.iter().any(|c| c.peer == peer && c.walking)
+        self.peer == peer
+            || self
+                .contributors
+                .iter()
+                .any(|c| c.peer == peer && c.walking)
     }
 
     /// Helpers walking the piece right now.
@@ -101,16 +145,37 @@ impl InflightPiece {
         }
     }
 
+    /// Asked by a peer whose request still counts: not by an idle owner.
     fn is_asked(&self, chunk: u32) -> bool {
-        self.asked.get(chunk as usize).copied().unwrap_or(false)
+        match self.asked.get(chunk as usize).copied().flatten() {
+            None => false,
+            Some(p) => !(p == self.peer && self.owner_idle()),
+        }
     }
 
-    fn set_asked(&mut self, chunk: u32) {
+    fn set_asked(&mut self, chunk: u32, peer: PeerHandle) {
         let i = chunk as usize;
         if self.asked.len() <= i {
-            self.asked.resize(i + 1, false);
+            self.asked.resize(i + 1, None);
         }
-        self.asked[i] = true;
+        self.asked[i] = Some(peer);
+    }
+
+    /// The peer's requests will not come: its chunks are re-askable at once.
+    fn forget_asked_by(&mut self, peer: PeerHandle) {
+        for a in self.asked.iter_mut().filter(|a| **a == Some(peer)) {
+            *a = None;
+        }
+    }
+
+    /// The walker that wrote nothing of this piece for the longest, if past [`HELPER_IDLE`].
+    fn idlest_walker(&self) -> Option<usize> {
+        self.contributors
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.walking && c.last_chunk_at.elapsed() > HELPER_IDLE)
+            .min_by_key(|(_, c)| c.last_chunk_at)
+            .map(|(i, _)| i)
     }
 }
 
@@ -251,8 +316,7 @@ impl PieceTracker {
         // A contributor whose walk had ended rejoins only under the cap.
         let again = self.rewalk.iter().copied().find(|p| {
             self.inflight.get(p).is_some_and(|i| {
-                i.may_walk(req.peer)
-                    || (i.is_contributor(req.peer) && i.walking() < MAX_HELPERS)
+                i.may_walk(req.peer) || (i.is_contributor(req.peer) && i.walking() < MAX_HELPERS)
             })
         });
         if let Some(piece) = again {
@@ -261,15 +325,20 @@ impl PieceTracker {
                 .inflight
                 .get_mut(&piece)
                 .and_then(|i| i.contributors.iter_mut().find(|c| c.peer == req.peer))
+                && !c.walking
             {
                 c.walking = true;
+                c.last_chunk_at = Instant::now();
             }
             return AcquireResult::Helping(piece);
         }
 
         // 0b. Help with a piece a reader waits on that another peer holds. Only walking helpers
-        // count against the cap. A peer whose walk on it ended walks it again only once more of
-        // its chunks were written since (re-entry needs progress, so it cannot spin).
+        // count against the cap, so a stalled owner does not keep 3 live helpers out. A slot is
+        // held by delivery: at the cap, the walker idle longest (past HELPER_IDLE) is displaced;
+        // its requests become re-askable, its walk stops at its next chunk, its late chunks are
+        // still written. A peer whose walk on it ended (or was displaced) walks it again only
+        // once more of its chunks were written since (re-entry needs progress: no spin).
         for &piece in req.waited_pieces {
             if self.chunks.is_piece_have(piece)
                 || self.no_share.contains(&piece)
@@ -280,21 +349,34 @@ impl PieceTracker {
             let Some(info) = self.inflight.get_mut(&piece) else {
                 continue;
             };
-            if info.peer == req.peer || info.walking() >= MAX_HELPERS {
+            if info.peer == req.peer {
                 continue;
             }
             let written = info.written;
-            if let Some(c) = info.contributors.iter_mut().find(|c| c.peer == req.peer) {
+            let me = info.contributors.iter().position(|c| c.peer == req.peer);
+            if let Some(i) = me {
+                let c = &info.contributors[i];
                 if c.walking || written <= c.ended_at_written {
                     continue;
                 }
-                c.walking = true;
-            } else {
-                info.remember(Contributor {
-                    peer: req.peer,
-                    walking: true,
-                    ended_at_written: 0,
-                });
+            }
+            if info.walking() >= MAX_HELPERS {
+                let Some(i) = info.idlest_walker() else {
+                    continue;
+                };
+                let gone = &mut info.contributors[i];
+                gone.walking = false;
+                gone.ended_at_written = written;
+                let gone = gone.peer;
+                info.forget_asked_by(gone);
+            }
+            match me {
+                Some(i) => {
+                    let c = &mut info.contributors[i];
+                    c.walking = true;
+                    c.last_chunk_at = Instant::now();
+                }
+                None => info.remember(Contributor::walker(req.peer)),
             }
             info.shared = true;
             return AcquireResult::Helping(piece);
@@ -379,7 +461,13 @@ impl PieceTracker {
         // Update ownership (piece stays in inflight, just changes owner)
         let info = self.inflight.get_mut(&piece)?;
         let written = info.written;
-        info.peer = req.peer;
+        let (old_last, old_delivered) = (info.owner_last_chunk_at, info.owner_delivered);
+        let mine = info
+            .contributors
+            .iter()
+            .find(|c| c.peer == req.peer)
+            .map_or(0, |c| c.delivered);
+        info.set_owner(req.peer, mine);
         info.started = Instant::now();
         info.contributors.retain(|c| c.peer != req.peer);
         if info.shared {
@@ -388,10 +476,12 @@ impl PieceTracker {
                 peer: old_peer,
                 walking: false,
                 ended_at_written: written,
+                last_chunk_at: old_last,
+                delivered: old_delivered,
             });
         }
-        // The old owner's requests are cancelled (on_steal): ask for everything not written.
-        info.asked.clear();
+        // The old owner's requests are cancelled (on_steal): its chunks are re-askable.
+        info.forget_asked_by(old_peer);
 
         Some(AcquireResult::Stolen {
             piece,
@@ -420,7 +510,7 @@ impl PieceTracker {
         if r == WantChunk::Request
             && let Some(info) = self.inflight.get_mut(&piece)
         {
-            info.set_asked(chunk_index);
+            info.set_asked(chunk_index, peer);
         }
         r
     }
@@ -511,13 +601,15 @@ impl PieceTracker {
                     .iter()
                     .position(|c| c.walking)
                     .unwrap_or(info.contributors.len() - 1);
-                info.peer = info.contributors.remove(i).peer;
+                let c = info.contributors.remove(i);
+                info.set_owner(c.peer, c.delivered);
             } else if let Some(i) = info.contributors.iter().position(|c| c.peer == peer) {
                 info.contributors.remove(i);
             } else {
                 continue;
             }
-            info.asked.clear();
+            // Its requests will not come.
+            info.forget_asked_by(peer);
             self.rewalk.insert(*p);
             changed += 1;
         }
@@ -549,9 +641,19 @@ impl PieceTracker {
         let mut n = 0;
         for info in self.inflight.values_mut() {
             let written = info.written;
-            for c in info.contributors.iter_mut().filter(|c| c.peer == peer && c.walking) {
+            let mut left = false;
+            for c in info
+                .contributors
+                .iter_mut()
+                .filter(|c| c.peer == peer && c.walking)
+            {
                 c.walking = false;
                 c.ended_at_written = written;
+                left = true;
+            }
+            if left {
+                // A choking peer may drop our requests: its chunks are re-askable at once.
+                info.forget_asked_by(peer);
                 n += 1;
             }
         }
@@ -579,20 +681,23 @@ impl PieceTracker {
 
     // === PASS-THROUGH METHODS ===
 
-    /// Mark a chunk as downloaded. Returns the result indicating if the piece is complete.
+    /// Mark a chunk as downloaded (written by `peer`). Returns the result indicating if the
+    /// piece is complete.
     pub fn mark_chunk_downloaded(
         &mut self,
         piece: &Piece<ByteBuf<'_>>,
+        peer: PeerHandle,
     ) -> Option<ChunkMarkingResult> {
         let first_time = self
             .chunks
             .get_lengths()
             .validate_piece_index(piece.index)
             .and_then(|p| {
-                let c = self
-                    .chunks
-                    .get_lengths()
-                    .chunk_info_from_received_data(p, piece.begin, piece.len().try_into().ok()?)?;
+                let c = self.chunks.get_lengths().chunk_info_from_received_data(
+                    p,
+                    piece.begin,
+                    piece.len().try_into().ok()?,
+                )?;
                 Some((p, !self.chunks.is_chunk_downloaded(p, c.chunk_index)))
             });
         let r = self.chunks.mark_chunk_downloaded(piece);
@@ -600,6 +705,13 @@ impl PieceTracker {
             && let Some(info) = self.inflight.get_mut(&p)
         {
             info.written += 1;
+            if info.peer == peer {
+                info.owner_last_chunk_at = Instant::now();
+                info.owner_delivered += 1;
+            } else if let Some(c) = info.contributors.iter_mut().find(|c| c.peer == peer) {
+                c.last_chunk_at = Instant::now();
+                c.delivered += 1;
+            }
         }
         r
     }
@@ -1151,11 +1263,18 @@ mod tests {
             AcquireResult::Reserved(p) => p,
             r => panic!("Expected Reserved, got {r:?}"),
         };
-        assert_eq!(tracker.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
+        assert_eq!(
+            tracker.wants_chunk(p0, 0, peer(1), false),
+            WantChunk::Request
+        );
         // Not the owner: stop.
         assert_eq!(tracker.wants_chunk(p0, 0, peer(2), false), WantChunk::Stop);
         // A piece nobody holds: stop.
-        let p3 = tracker.chunks().get_lengths().validate_piece_index(3).unwrap();
+        let p3 = tracker
+            .chunks()
+            .get_lengths()
+            .validate_piece_index(3)
+            .unwrap();
         assert_eq!(tracker.wants_chunk(p3, 0, peer(1), false), WantChunk::Stop);
         // After a steal the old owner stops.
         std::thread::sleep(Duration::from_millis(5));
@@ -1169,12 +1288,18 @@ mod tests {
             peer_has_piece: |p| p == p0,
             can_steal: |_| true,
         });
-        assert!(matches!(r, AcquireResult::Stolen { piece, .. } if piece == p0), "{r:?}");
+        assert!(
+            matches!(r, AcquireResult::Stolen { piece, .. } if piece == p0),
+            "{r:?}"
+        );
         assert_eq!(tracker.wants_chunk(p0, 0, peer(1), false), WantChunk::Stop);
-        assert_eq!(tracker.wants_chunk(p0, 0, peer(2), false), WantChunk::Request);
+        assert_eq!(
+            tracker.wants_chunk(p0, 0, peer(2), false),
+            WantChunk::Request
+        );
         // A written chunk is skipped.
         let data = vec![0u8; 16384];
-        let r = tracker.mark_chunk_downloaded(&Piece::from_data(0, 0, &data[..]));
+        let r = tracker.mark_chunk_downloaded(&Piece::from_data(0, 0, &data[..]), peer(2));
         assert!(matches!(r, Some(ChunkMarkingResult::Completed)));
         assert_eq!(tracker.wants_chunk(p0, 0, peer(2), false), WantChunk::Skip);
     }
@@ -1224,8 +1349,17 @@ mod tests {
     }
 
     fn write_chunk(t: &mut PieceTracker, piece: u32, chunk: u32) -> Option<ChunkMarkingResult> {
+        write_chunk_by(t, piece, chunk, peer(1))
+    }
+
+    fn write_chunk_by(
+        t: &mut PieceTracker,
+        piece: u32,
+        chunk: u32,
+        by: PeerHandle,
+    ) -> Option<ChunkMarkingResult> {
         let data = vec![0u8; 16384];
-        t.mark_chunk_downloaded(&Piece::from_data(piece, chunk * 16384, &data[..]))
+        t.mark_chunk_downloaded(&Piece::from_data(piece, chunk * 16384, &data[..]), by)
     }
 
     fn names(t: &PieceTracker, p: ValidPieceIndex) -> Vec<PeerHandle> {
@@ -1254,15 +1388,26 @@ mod tests {
             r => panic!("Expected Reserved, got {r:?}"),
         }
         // A reader waits on piece 0: peer 3 helps.
-        assert!(matches!(acquire(&mut t, &fi, peer(3), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert!(
+            matches!(acquire(&mut t, &fi, peer(3), &[p0], None), AcquireResult::Helping(p) if p == p0)
+        );
         // The owner is not its own helper; a helper is not added twice.
-        assert!(!matches!(acquire(&mut t, &fi, peer(1), &[p0], None), AcquireResult::Helping(_)));
-        assert!(!matches!(acquire(&mut t, &fi, peer(3), &[p0], None), AcquireResult::Helping(_)));
+        assert!(!matches!(
+            acquire(&mut t, &fi, peer(1), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
+        assert!(!matches!(
+            acquire(&mut t, &fi, peer(3), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         assert_eq!(names(&t, p0), vec![peer(3)]);
         // A waited piece nobody holds is not "helped": it is reserved as usual.
         let p4 = t.chunks().get_lengths().validate_piece_index(4).unwrap();
         let (mut t2, fi2) = multi_chunk_tracker(5);
-        assert!(matches!(acquire(&mut t2, &fi2, peer(1), &[p4], None), AcquireResult::Reserved(_)));
+        assert!(matches!(
+            acquire(&mut t2, &fi2, peer(1), &[p4], None),
+            AcquireResult::Reserved(_)
+        ));
     }
 
     #[test]
@@ -1270,7 +1415,9 @@ mod tests {
         let (mut t, fi) = multi_chunk_tracker(8);
         let p0 = piece0(&mut t, &fi);
         for i in 0..u8::try_from(MAX_HELPERS).unwrap() {
-            assert!(matches!(acquire(&mut t, &fi, peer(2 + i), &[p0], None), AcquireResult::Helping(p) if p == p0));
+            assert!(
+                matches!(acquire(&mut t, &fi, peer(2 + i), &[p0], None), AcquireResult::Helping(p) if p == p0)
+            );
         }
         match acquire(&mut t, &fi, peer(9), &[p0], None) {
             AcquireResult::Reserved(p) => assert_ne!(p, p0),
@@ -1283,7 +1430,10 @@ mod tests {
     fn test_wants_chunk_keeps_owner_and_helpers_disjoint() {
         let (mut t, fi) = multi_chunk_tracker(5);
         let p0 = piece0(&mut t, &fi);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(2), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         // Owner forward, helper backward.
         assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
         assert_eq!(t.wants_chunk(p0, 3, peer(2), false), WantChunk::Request);
@@ -1293,7 +1443,10 @@ mod tests {
         assert_eq!(t.wants_chunk(p0, 0, peer(2), false), WantChunk::Skip);
         assert_eq!(t.wants_chunk(p0, 1, peer(1), false), WantChunk::Request);
         // Written: skipped, in both passes.
-        assert!(matches!(write_chunk(&mut t, 0, 3), Some(ChunkMarkingResult::NotCompleted)));
+        assert!(matches!(
+            write_chunk(&mut t, 0, 3),
+            Some(ChunkMarkingResult::NotCompleted)
+        ));
         assert_eq!(t.wants_chunk(p0, 3, peer(1), true), WantChunk::Skip);
         // Endgame: asked by the owner, not written: the helper may ask too.
         assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Request);
@@ -1305,15 +1458,24 @@ mod tests {
             r => panic!("{r:?}"),
         };
         assert_eq!(t.wants_chunk(p_other, 0, peer(5), true), WantChunk::Stop);
-        assert_eq!(t.wants_chunk(p_other, 0, peer(5), false), WantChunk::Request);
+        assert_eq!(
+            t.wants_chunk(p_other, 0, peer(5), false),
+            WantChunk::Request
+        );
     }
 
     #[test]
     fn test_owner_death_promotes_a_helper_and_keeps_chunks() {
         let (mut t, fi) = multi_chunk_tracker(5);
         let p0 = piece0(&mut t, &fi);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
-        assert!(matches!(acquire(&mut t, &fi, peer(3), &[p0], None), AcquireResult::Helping(_)));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(2), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(3), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
         assert_eq!(t.wants_chunk(p0, 3, peer(2), false), WantChunk::Request);
         write_chunk(&mut t, 0, 3);
@@ -1325,8 +1487,13 @@ mod tests {
         assert!(t.chunks().is_chunk_downloaded(p0, 3));
         assert_eq!(t.peek_chunk(p0, 0, peer(2), false), WantChunk::Request);
         // The next contributor asking for work walks the piece again, once.
-        assert!(matches!(acquire(&mut t, &fi, peer(3), &[], None), AcquireResult::Helping(p) if p == p0));
-        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[], None), AcquireResult::Helping(_)));
+        assert!(
+            matches!(acquire(&mut t, &fi, peer(3), &[], None), AcquireResult::Helping(p) if p == p0)
+        );
+        assert!(!matches!(
+            acquire(&mut t, &fi, peer(2), &[], None),
+            AcquireResult::Helping(_)
+        ));
         // A helper dying leaves the owner alone.
         assert_eq!(t.release_pieces_owned_by(peer(3)), 1);
         assert!(names(&t, p0).is_empty());
@@ -1341,7 +1508,10 @@ mod tests {
     fn test_take_inflight_names_contributors() {
         let (mut t, fi) = multi_chunk_tracker(5);
         let p0 = piece0(&mut t, &fi);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(2), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         let taken = t.take_inflight(p0).unwrap();
         assert_eq!(taken.contributors, vec![peer(1), peer(2)]);
         assert!(taken.shared);
@@ -1358,7 +1528,10 @@ mod tests {
     fn test_shared_hash_failure_makes_the_piece_single_source() {
         let (mut t, fi) = multi_chunk_tracker(5);
         let p0 = piece0(&mut t, &fi);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(2), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         for c in 0..4 {
             write_chunk(&mut t, 0, c);
         }
@@ -1368,15 +1541,23 @@ mod tests {
         assert!(!t.chunks().is_piece_have(p0));
         assert!(!t.chunks().is_chunk_downloaded(p0, 0));
         // Requeued: reserved again first, but nobody may help with it now.
-        assert!(matches!(acquire(&mut t, &fi, peer(1), &[p0], None), AcquireResult::Reserved(p) if p == p0));
-        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert!(
+            matches!(acquire(&mut t, &fi, peer(1), &[p0], None), AcquireResult::Reserved(p) if p == p0)
+        );
+        assert!(!matches!(
+            acquire(&mut t, &fi, peer(2), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
     }
 
     #[test]
     fn test_steal_with_helpers() {
         let (mut t, fi) = multi_chunk_tracker(1);
         let p0 = piece0(&mut t, &fi);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(2), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
         std::thread::sleep(Duration::from_millis(5));
         // A third peer steals from the owner: the helper stays, the old owner stops, the old
@@ -1424,7 +1605,9 @@ mod tests {
         });
         assert!(matches!(r, AcquireResult::NoneAvailable), "{r:?}");
         t.mark_piece_hash_failed(p0);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[], None), AcquireResult::Reserved(p) if p == p0));
+        assert!(
+            matches!(acquire(&mut t, &fi, peer(2), &[], None), AcquireResult::Reserved(p) if p == p0)
+        );
     }
 
     #[test]
@@ -1432,14 +1615,21 @@ mod tests {
         let (mut t, fi) = multi_chunk_tracker(8);
         let p0 = piece0(&mut t, &fi);
         for i in 2..5 {
-            assert!(matches!(acquire(&mut t, &fi, peer(i), &[p0], None), AcquireResult::Helping(p) if p == p0));
+            assert!(
+                matches!(acquire(&mut t, &fi, peer(i), &[p0], None), AcquireResult::Helping(p) if p == p0)
+            );
         }
         // Cap reached: a fourth gets a piece of its own.
-        assert!(!matches!(acquire(&mut t, &fi, peer(5), &[p0], None), AcquireResult::Helping(_)));
+        assert!(!matches!(
+            acquire(&mut t, &fi, peer(5), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         // One walk ends: the cap frees, the fourth (a new peer) joins.
         t.walk_ended(p0, peer(3));
         assert_eq!(t.get_inflight(p0).unwrap().walking(), 2);
-        assert!(matches!(acquire(&mut t, &fi, peer(6), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert!(
+            matches!(acquire(&mut t, &fi, peer(6), &[p0], None), AcquireResult::Helping(p) if p == p0)
+        );
         assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
         assert_eq!(names(&t, p0).len(), 4);
         // A choking walker leaves the walk too.
@@ -1452,13 +1642,19 @@ mod tests {
     fn test_a_finished_helpers_late_chunk_is_accepted() {
         let (mut t, fi) = multi_chunk_tracker(5);
         let p0 = piece0(&mut t, &fi);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(2), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         assert_eq!(t.wants_chunk(p0, 3, peer(2), false), WantChunk::Request);
         t.walk_ended(p0, peer(2));
         // It requests nothing more, but what it asked for is still written.
         assert_eq!(t.wants_chunk(p0, 2, peer(2), false), WantChunk::Stop);
         assert!(t.get_inflight(p0).unwrap().is_contributor(peer(2)));
-        assert!(matches!(write_chunk(&mut t, 0, 3), Some(ChunkMarkingResult::NotCompleted)));
+        assert!(matches!(
+            write_chunk(&mut t, 0, 3),
+            Some(ChunkMarkingResult::NotCompleted)
+        ));
         let taken = t.take_inflight(p0).unwrap();
         assert_eq!(taken.contributors, vec![peer(1), peer(2)]);
     }
@@ -1467,22 +1663,35 @@ mod tests {
     fn test_reentry_needs_progress_so_it_cannot_spin() {
         let (mut t, fi) = multi_chunk_tracker(5);
         let p0 = piece0(&mut t, &fi);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(2), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
         // Walking: not handed the same piece again.
-        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert!(
+            !matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
+        );
         t.walk_ended(p0, peer(2));
         // Ended, nothing written since: asking again and again never gets it.
         for _ in 0..5 {
-            assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+            assert!(
+                !matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
+            );
         }
         // A chunk written since: it may walk once more, then not until the next one.
         write_chunk(&mut t, 0, 1);
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert!(
+            matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
+        );
         t.walk_ended(p0, peer(2));
-        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert!(
+            !matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
+        );
         // A written chunk written again (duplicate) is not progress.
         write_chunk(&mut t, 0, 1);
-        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert!(
+            !matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
+        );
     }
 
     #[test]
@@ -1491,21 +1700,183 @@ mod tests {
         let p0 = piece0(&mut t, &fi);
         // peer(2) and peer(6) help and end their walks, then three more fill the cap.
         for i in [2, 6] {
-            assert!(matches!(acquire(&mut t, &fi, peer(i), &[p0], None), AcquireResult::Helping(_)));
+            assert!(matches!(
+                acquire(&mut t, &fi, peer(i), &[p0], None),
+                AcquireResult::Helping(_)
+            ));
             t.walk_ended(p0, peer(i));
         }
         for i in 3..6 {
-            assert!(matches!(acquire(&mut t, &fi, peer(i), &[p0], None), AcquireResult::Helping(_)));
+            assert!(matches!(
+                acquire(&mut t, &fi, peer(i), &[p0], None),
+                AcquireResult::Helping(_)
+            ));
         }
         assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
         // A finished contributor dies: the piece is to be walked again, but the cap is full.
         t.release_pieces_owned_by(peer(6));
-        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert!(
+            !matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
+        );
         assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
         // A walker ends: now the finished contributor may walk again.
         t.walk_ended(p0, peer(5));
-        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert!(
+            matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
+        );
         assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
+    }
+
+    // === A walking slot is held by delivery ===
+
+    fn ago(secs: u64) -> Instant {
+        Instant::now() - Duration::from_secs(secs)
+    }
+
+    fn backdate(t: &mut PieceTracker, p: ValidPieceIndex, who: PeerHandle, secs: u64) {
+        let info = t.inflight.get_mut(&p).unwrap();
+        if info.peer == who {
+            info.owner_last_chunk_at = ago(secs);
+        }
+        for c in info.contributors.iter_mut().filter(|c| c.peer == who) {
+            c.last_chunk_at = ago(secs);
+        }
+    }
+
+    fn is_walking(t: &PieceTracker, p: ValidPieceIndex, who: PeerHandle) -> bool {
+        t.get_inflight(p)
+            .unwrap()
+            .contributors
+            .iter()
+            .any(|c| c.peer == who && c.walking)
+    }
+
+    fn helping(r: &AcquireResult, p0: ValidPieceIndex) -> bool {
+        matches!(r, AcquireResult::Helping(p) if *p == p0)
+    }
+
+    fn fill_cap(t: &mut PieceTracker, fi: &FileInfos, p0: ValidPieceIndex) {
+        for i in 2..5 {
+            assert!(helping(&acquire(t, fi, peer(i), &[p0], None), p0));
+        }
+    }
+
+    #[test]
+    fn test_eviction_only_past_helper_idle() {
+        let (mut t, fi) = multi_chunk_tracker(8);
+        let p0 = piece0(&mut t, &fi);
+        fill_cap(&mut t, &fi, p0);
+        // All three walkers started just now: nobody is displaced.
+        assert!(!helping(&acquire(&mut t, &fi, peer(9), &[p0], None), p0));
+        // Just under HELPER_IDLE: still not.
+        backdate(&mut t, p0, peer(3), HELPER_IDLE.as_secs() - 1);
+        assert!(!helping(&acquire(&mut t, &fi, peer(9), &[p0], None), p0));
+        // Past it: the idle walker gives its slot up, and only it.
+        backdate(&mut t, p0, peer(3), HELPER_IDLE.as_secs() + 1);
+        assert!(helping(&acquire(&mut t, &fi, peer(9), &[p0], None), p0));
+        assert!(!is_walking(&t, p0, peer(3)));
+        assert!(is_walking(&t, p0, peer(9)));
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS);
+    }
+
+    #[test]
+    fn test_never_evicts_a_walker_that_delivered_within_helper_idle() {
+        let (mut t, fi) = multi_chunk_tracker(8);
+        let p0 = piece0(&mut t, &fi);
+        fill_cap(&mut t, &fi, p0);
+        for i in 2..5 {
+            backdate(&mut t, p0, peer(i), 10);
+        }
+        // peer(2) started first but delivers a chunk now.
+        write_chunk_by(&mut t, 0, 3, peer(2));
+        assert_eq!(t.get_inflight(p0).unwrap().contributors[0].delivered, 1);
+        for newcomer in [9, 10] {
+            assert!(helping(
+                &acquire(&mut t, &fi, peer(newcomer), &[p0], None),
+                p0
+            ));
+        }
+        // The two idle ones went; the one that delivered stays; nobody else is idle now.
+        assert!(is_walking(&t, p0, peer(2)));
+        assert!(!is_walking(&t, p0, peer(3)) && !is_walking(&t, p0, peer(4)));
+        assert!(!helping(&acquire(&mut t, &fi, peer(11), &[p0], None), p0));
+    }
+
+    #[test]
+    fn test_displaced_walker_late_chunk_accepted_and_its_chunks_reaskable() {
+        let (mut t, fi) = multi_chunk_tracker(8);
+        let p0 = piece0(&mut t, &fi);
+        // The owner asks for nothing (stalled before its first request); helpers walk backward.
+        fill_cap(&mut t, &fi, p0);
+        assert_eq!(t.wants_chunk(p0, 3, peer(2), false), WantChunk::Request);
+        assert_eq!(t.wants_chunk(p0, 2, peer(2), false), WantChunk::Request);
+        // Another walker skips what peer(2) asked for.
+        assert_eq!(t.peek_chunk(p0, 3, peer(3), false), WantChunk::Skip);
+        backdate(&mut t, p0, peer(2), HELPER_IDLE.as_secs() + 1);
+        assert!(helping(&acquire(&mut t, &fi, peer(9), &[p0], None), p0));
+        // Displaced: its walk stops, its chunks are re-askable at once (first pass), ...
+        assert_eq!(t.peek_chunk(p0, 3, peer(2), false), WantChunk::Stop);
+        assert_eq!(t.peek_chunk(p0, 3, peer(3), false), WantChunk::Request);
+        assert_eq!(t.peek_chunk(p0, 2, peer(9), false), WantChunk::Request);
+        // ... and its late chunk is still written as a contributor's.
+        let info = t.get_inflight(p0).unwrap();
+        assert!(info.is_contributor(peer(2)));
+        write_chunk_by(&mut t, 0, 3, peer(2));
+        assert_eq!(t.peek_chunk(p0, 3, peer(3), false), WantChunk::Skip);
+        let info = t.get_inflight(p0).unwrap();
+        assert_eq!(
+            info.contributors
+                .iter()
+                .find(|c| c.peer == peer(2))
+                .unwrap()
+                .delivered,
+            1
+        );
+    }
+
+    #[test]
+    fn test_stalled_owner_not_counted_and_its_chunks_reaskable() {
+        let (mut t, fi) = multi_chunk_tracker(8);
+        let p0 = piece0(&mut t, &fi);
+        // The owner asked for chunks 0 and 1, then stalled.
+        assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
+        assert_eq!(t.wants_chunk(p0, 1, peer(1), false), WantChunk::Request);
+        // Three helpers walk beside it: the owner does not take a walking slot.
+        fill_cap(&mut t, &fi, p0);
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS);
+        // While the owner delivers, its asked chunks are its own.
+        assert_eq!(t.peek_chunk(p0, 1, peer(2), false), WantChunk::Skip);
+        // Idle past HELPER_IDLE: walkers may ask for them in the first pass.
+        backdate(&mut t, p0, peer(1), HELPER_IDLE.as_secs() + 1);
+        assert!(t.get_inflight(p0).unwrap().owner_idle());
+        assert_eq!(t.peek_chunk(p0, 1, peer(2), false), WantChunk::Request);
+        assert_eq!(t.wants_chunk(p0, 0, peer(2), false), WantChunk::Request);
+        // Re-asked by a live walker: skipped by the others again.
+        assert_eq!(t.peek_chunk(p0, 0, peer(3), false), WantChunk::Skip);
+        // The owner delivers again: its own asks count again.
+        write_chunk_by(&mut t, 0, 3, peer(1));
+        assert!(!t.get_inflight(p0).unwrap().owner_idle());
+        assert_eq!(t.peek_chunk(p0, 1, peer(2), false), WantChunk::Skip);
+    }
+
+    #[test]
+    fn test_displaced_walker_cannot_bounce_back_without_progress() {
+        let (mut t, fi) = multi_chunk_tracker(8);
+        let p0 = piece0(&mut t, &fi);
+        fill_cap(&mut t, &fi, p0);
+        backdate(&mut t, p0, peer(2), HELPER_IDLE.as_secs() + 1);
+        assert!(helping(&acquire(&mut t, &fi, peer(9), &[p0], None), p0));
+        // peer(2) asks at once, even with an idle walker to displace: no progress, no entry.
+        backdate(&mut t, p0, peer(3), HELPER_IDLE.as_secs() + 1);
+        for _ in 0..3 {
+            assert!(!helping(&acquire(&mut t, &fi, peer(2), &[p0], None), p0));
+        }
+        assert!(is_walking(&t, p0, peer(3)));
+        // A chunk was written since: now it may displace the idle walker.
+        write_chunk_by(&mut t, 0, 0, peer(1));
+        assert!(helping(&acquire(&mut t, &fi, peer(2), &[p0], None), p0));
+        assert!(!is_walking(&t, p0, peer(3)));
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS);
     }
 
     #[test]
@@ -1515,7 +1886,9 @@ mod tests {
         let p0 = piece0(&mut t, &fi);
         for i in 0..(MAX_CONTRIBUTORS as u8 + 6) {
             let who = peer(10 + i);
-            assert!(matches!(acquire(&mut t, &fi, who, &[p0], None), AcquireResult::Helping(p) if p == p0));
+            assert!(
+                matches!(acquire(&mut t, &fi, who, &[p0], None), AcquireResult::Helping(p) if p == p0)
+            );
             if i < MAX_CONTRIBUTORS as u8 + 4 {
                 t.walk_ended(p0, who);
             }

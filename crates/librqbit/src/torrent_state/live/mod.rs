@@ -1702,13 +1702,21 @@ impl PeerHandler {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
-                    match aframe!(tokio::time::timeout(
-                        // Half of default rw timeout not to race with it.
-                        Duration::from_secs(5),
-                        new_piece_notify
-                    ))
-                    .await
+                    // While a read waits, ask again soon: a walking slot of the waited piece
+                    // frees once its walker is idle past HELPER_IDLE, which nothing announces.
+                    let retry = if self
+                        .state
+                        .streams
+                        .iter_waited_pieces(&self.state.lengths)
+                        .next()
+                        .is_some()
                     {
+                        Duration::from_secs(1)
+                    } else {
+                        // Half of default rw timeout not to race with it.
+                        Duration::from_secs(5)
+                    };
+                    match aframe!(tokio::time::timeout(retry, new_piece_notify)).await {
                         Ok(()) => debug!("woken up, new pieces might be available"),
                         Err(_) => debug!("woken up by sleep timer"),
                     }
@@ -1965,7 +1973,7 @@ impl PeerHandler {
 
             let full_piece_download_time = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
-                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
+                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece, addr);
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
                 match chunk_marking_result {
@@ -2001,11 +2009,9 @@ impl PeerHandler {
 
             // The other contributors' requests for this piece are not needed any more.
             for c in taken.contributors.iter().filter(|c| **c != addr) {
-                state
-                    .peers
-                    .with_live_mut(*c, "cancel_on_complete", |live| {
-                        live.cancel_inflight_requests_for_piece(chunk_info.piece_index);
-                    });
+                state.peers.with_live_mut(*c, "cancel_on_complete", |live| {
+                    live.cancel_inflight_requests_for_piece(chunk_info.piece_index);
+                });
             }
 
             // A helper may still be writing a chunk of this piece (it passed the in-flight check
