@@ -62,11 +62,25 @@ impl TorrentStreams {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register_waker(&self, stream_id: StreamId, waker: Waker) {
+    /// Returns true when the stream was not waiting before (a read starts waiting).
+    fn register_waker(&self, stream_id: StreamId, waker: Waker) -> bool {
         if let Some(mut s) = self.streams.get_mut(&stream_id) {
             let vm = s.value_mut();
-            vm.waker = Some(waker);
+            return vm.waker.replace(waker).is_none();
         }
+        false
+    }
+
+    /// The piece each stream's read is blocked on right now (its waker is set). Streams that are
+    /// opened but not read (peeks, pre-rolls) never register a waker, so never appear.
+    pub(crate) fn iter_waited_pieces<'a>(
+        &'a self,
+        lengths: &'a Lengths,
+    ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
+        self.streams
+            .iter()
+            .filter(|s| s.value().waker.is_some())
+            .filter_map(|s| s.value().current_piece(lengths).map(|p| p.id))
     }
 
     // Interleave 1st, 2nd etc pieces from each active stream in turn until they get 1/10th of the file .
@@ -189,14 +203,20 @@ impl AsyncRead for FileStream {
 
         // if the piece is not there, register to wake when it is
         // check if we have the piece for real
-        let have = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
+        let (have, started_waiting) = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
             let have = ct.get_have_pieces().as_slice()[current.id.get() as usize];
+            let mut started_waiting = false;
             if !have {
-                self.streams
+                started_waiting = self
+                    .streams
                     .register_waker(self.stream_id, cx.waker().clone());
             }
-            have
+            (have, started_waiting)
         }));
+        if started_waiting && let Some(live) = self.torrent.live() {
+            // Idle peers sleep until new pieces may be available: let them help now.
+            live.notify_new_pieces();
+        }
         if !have {
             debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
             return Poll::Pending;

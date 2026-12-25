@@ -24,11 +24,61 @@ use crate::{
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
 
+/// At most this many peers help the owner of a piece a reader waits on.
+pub const MAX_HELPERS: usize = 3;
+
 /// Tracks a piece currently being downloaded.
 #[derive(Debug, Clone)]
 pub struct InflightPiece {
     pub peer: PeerHandle,
     pub started: Instant,
+    /// Other peers fetching the piece's missing chunks while a reader waits on it
+    /// (at most [`MAX_HELPERS`]). The owner walks the chunks forward, helpers backward.
+    pub helpers: Vec<PeerHandle>,
+    /// A helper joined at some point: the data may come from more than one peer.
+    pub shared: bool,
+    /// Chunks a contributor has requested (lazily sized; empty = none). Keeps the walkers'
+    /// requests disjoint; reset when a contributor leaves, as its requests will not come.
+    asked: Vec<bool>,
+}
+
+impl InflightPiece {
+    fn new(peer: PeerHandle) -> Self {
+        Self {
+            peer,
+            started: Instant::now(),
+            helpers: Vec::new(),
+            shared: false,
+            asked: Vec::new(),
+        }
+    }
+
+    fn is_contributor(&self, peer: PeerHandle) -> bool {
+        self.peer == peer || self.helpers.contains(&peer)
+    }
+
+    fn is_asked(&self, chunk: u32) -> bool {
+        self.asked.get(chunk as usize).copied().unwrap_or(false)
+    }
+
+    fn set_asked(&mut self, chunk: u32) {
+        let i = chunk as usize;
+        if self.asked.len() <= i {
+            self.asked.resize(i + 1, false);
+        }
+        self.asked[i] = true;
+    }
+}
+
+/// What [`PieceTracker::take_inflight`] hands back for a piece whose chunks are all in.
+#[derive(Debug, Clone)]
+pub struct TakenPiece {
+    /// Time since the current owner got the piece.
+    pub elapsed: Duration,
+    /// Owner and helpers at completion (the completer among them).
+    pub contributors: Vec<PeerHandle>,
+    /// Whether more than one peer may have written its chunks.
+    pub shared: bool,
 }
 
 /// Result of attempting to acquire a piece.
@@ -41,6 +91,9 @@ pub enum AcquireResult {
         piece: ValidPieceIndex,
         from_peer: PeerHandle,
     },
+    /// The peer helps fetch the missing chunks of a piece in flight with another owner
+    /// (a reader waits on it), or walks again a piece it contributes to after a contributor left.
+    Helping(ValidPieceIndex),
     /// No pieces are available for this peer.
     NoneAvailable,
 }
@@ -69,6 +122,8 @@ where
     pub peer_avg_time: Option<Duration>,
     /// Priority pieces to check first (e.g., for streaming).
     pub priority_pieces: I,
+    /// Pieces a reader is blocked on right now: in flight with another peer, they take helpers.
+    pub waited_pieces: &'a [ValidPieceIndex],
     /// File download priority ordering.
     pub file_priorities: &'a FilePriorities,
     /// File metadata for iterating pieces.
@@ -90,6 +145,14 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    /// Pieces that failed their hash after more than one peer wrote them: single-source from now on.
+    no_share: HashSet<ValidPieceIndex>,
+    /// In-flight pieces whose requests were reset (a contributor left): the next contributor to
+    /// ask for work walks them again.
+    rewalk: HashSet<ValidPieceIndex>,
+    /// Pieces whose chunks are all in, between take_inflight and the hash verdict: neither
+    /// have nor in flight, so the stream priority loop must not hand them out again.
+    hashing: HashSet<ValidPieceIndex>,
 }
 
 impl PieceTracker {
@@ -100,6 +163,9 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            no_share: HashSet::new(),
+            rewalk: HashSet::new(),
+            hashing: HashSet::new(),
         }
     }
 
@@ -137,6 +203,36 @@ impl PieceTracker {
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
+        // 0a. A piece this peer contributes to whose requests were reset: walk it again.
+        let again = self.rewalk.iter().copied().find(|p| {
+            self.inflight
+                .get(p)
+                .is_some_and(|i| i.is_contributor(req.peer))
+        });
+        if let Some(piece) = again {
+            self.rewalk.remove(&piece);
+            return AcquireResult::Helping(piece);
+        }
+
+        // 0b. Help with a piece a reader waits on that another peer holds.
+        for &piece in req.waited_pieces {
+            if self.chunks.is_piece_have(piece)
+                || self.no_share.contains(&piece)
+                || !(req.peer_has_piece)(piece)
+            {
+                continue;
+            }
+            let Some(info) = self.inflight.get_mut(&piece) else {
+                continue;
+            };
+            if info.is_contributor(req.peer) || info.helpers.len() >= MAX_HELPERS {
+                continue;
+            }
+            info.helpers.push(req.peer);
+            info.shared = true;
+            return AcquireResult::Helping(piece);
+        }
+
         // 1. Try steal with 10x threshold (very slow peer)
         if let Some(result) = self.try_steal(&req, 10.0) {
             return result;
@@ -147,6 +243,7 @@ impl PieceTracker {
         for piece in &mut req.priority_pieces {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
+                && !self.hashing.contains(&piece)
                 && (req.peer_has_piece)(piece)
             {
                 return self.reserve_piece(piece, req.peer);
@@ -177,13 +274,8 @@ impl PieceTracker {
     /// Reserve a piece: remove from queue, add to inflight.
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
         self.chunks.reserve_needed_piece(piece);
-        self.inflight.insert(
-            piece,
-            InflightPiece {
-                peer,
-                started: Instant::now(),
-            },
-        );
+        self.rewalk.remove(&piece);
+        self.inflight.insert(piece, InflightPiece::new(peer));
         AcquireResult::Reserved(piece)
     }
 
@@ -221,6 +313,9 @@ impl PieceTracker {
         let info = self.inflight.get_mut(&piece)?;
         info.peer = req.peer;
         info.started = Instant::now();
+        info.helpers.retain(|h| *h != req.peer);
+        // The old owner's requests are cancelled (on_steal): ask for everything not written.
+        info.asked.clear();
 
         Some(AcquireResult::Stolen {
             piece,
@@ -230,21 +325,49 @@ impl PieceTracker {
 
     // === PIECE COMPLETION ===
 
-    /// Asked by a peer's requester right before it requests one chunk of a piece it acquired.
+    /// Asked by a peer's requester right before it requests one chunk of a piece it acquired
+    /// (owner, or helper); records the request.
     ///
     /// `Stop`: the piece is no longer this peer's to fetch (stolen, completed, released), so
-    /// the rest of its chunks must not be requested. `Skip`: the chunk is already written.
+    /// the rest of its chunks must not be requested. `Skip`: the chunk is written, or another
+    /// contributor asked for it. With `endgame` (a second pass, only for a piece that had
+    /// helpers) chunks asked by others but not written yet are requested too, so one stalled
+    /// contributor cannot hold the piece.
     pub fn wants_chunk(
         &mut self,
         piece: ValidPieceIndex,
         chunk_index: u32,
         peer: PeerHandle,
+        endgame: bool,
     ) -> WantChunk {
-        match self.inflight.get(&piece) {
-            Some(info) if info.peer == peer => {}
+        let r = self.peek_chunk(piece, chunk_index, peer, endgame);
+        if r == WantChunk::Request
+            && let Some(info) = self.inflight.get_mut(&piece)
+        {
+            info.set_asked(chunk_index);
+        }
+        r
+    }
+
+    /// [`Self::wants_chunk`] without recording anything (asked before waiting for a slot).
+    pub fn peek_chunk(
+        &self,
+        piece: ValidPieceIndex,
+        chunk_index: u32,
+        peer: PeerHandle,
+        endgame: bool,
+    ) -> WantChunk {
+        let info = match self.inflight.get(&piece) {
+            Some(info) if info.is_contributor(peer) => info,
             _ => return WantChunk::Stop,
+        };
+        if endgame && !info.shared {
+            return WantChunk::Stop;
         }
         if self.chunks.is_chunk_downloaded(piece, chunk_index) {
+            return WantChunk::Skip;
+        }
+        if !endgame && info.is_asked(chunk_index) {
             return WantChunk::Skip;
         }
         WantChunk::Request
@@ -255,37 +378,69 @@ impl PieceTracker {
     /// Returns download duration if piece was in-flight.
     /// Note: Does NOT mark the piece as downloaded - caller should do hash check
     /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
-    pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
+    pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<TakenPiece> {
         let inflight = self.inflight.remove(&piece)?;
-        Some(inflight.started.elapsed())
+        self.rewalk.remove(&piece);
+        self.hashing.insert(piece);
+        let mut contributors = inflight.helpers;
+        contributors.insert(0, inflight.peer);
+        Some(TakenPiece {
+            elapsed: inflight.started.elapsed(),
+            contributors,
+            shared: inflight.shared,
+        })
     }
 
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+        self.hashing.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
     /// Mark piece as failed after hash verification failure - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
+        self.hashing.remove(&piece);
+        self.chunks.mark_piece_broken_if_not_have(piece);
+    }
+
+    /// A piece more than one peer wrote failed its hash: nobody can be blamed, so it is
+    /// requeued and fetched from a single peer from now on (that one is blamed if it fails again).
+    pub fn mark_shared_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
+        self.no_share.insert(piece);
+        self.hashing.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
     /// Release all pieces owned by a peer (on peer death).
     ///
-    /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
-    /// Returns the number of pieces released.
+    /// A piece it owned alone moves from IN_FLIGHT back to QUEUED. A piece with helpers stays in
+    /// flight, its chunks kept: the first helper becomes the owner. A piece it helped with loses
+    /// it as a helper. Either way the piece's requests are reset (the dead peer's will not come)
+    /// and it is walked again. Returns the number of pieces released or changed.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
-        // Collect pieces to release (can't modify while iterating)
-        let pieces_to_release: Vec<_> = self
-            .inflight
-            .iter()
-            .filter(|(_, info)| info.peer == peer)
-            .map(|(p, _)| *p)
-            .collect();
+        let mut requeue = Vec::new();
+        let mut changed = 0;
+        for (p, info) in self.inflight.iter_mut() {
+            if info.peer == peer {
+                if info.helpers.is_empty() {
+                    requeue.push(*p);
+                    continue;
+                }
+                info.peer = info.helpers.remove(0);
+            } else if let Some(i) = info.helpers.iter().position(|h| *h == peer) {
+                info.helpers.remove(i);
+            } else {
+                continue;
+            }
+            info.asked.clear();
+            self.rewalk.insert(*p);
+            changed += 1;
+        }
 
-        let count = pieces_to_release.len();
-        for piece in pieces_to_release {
+        let count = requeue.len() + changed;
+        for piece in requeue {
             self.inflight.remove(&piece);
+            self.rewalk.remove(&piece);
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         count
@@ -423,6 +578,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true, // Peer has all pieces
@@ -456,6 +612,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() >= 2,
@@ -484,6 +641,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -517,6 +675,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -545,6 +704,7 @@ mod tests {
             peer: peer(2),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p == piece, // Only has the failed piece
@@ -574,6 +734,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -586,6 +747,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -600,6 +762,7 @@ mod tests {
             peer: peer_b,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -639,6 +802,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -648,6 +812,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -665,6 +830,7 @@ mod tests {
             peer: peer(2),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -703,6 +869,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: priority.into_iter(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -729,6 +896,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| false, // Peer has nothing
@@ -777,6 +945,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -793,6 +962,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -815,6 +985,7 @@ mod tests {
             peer: peer_b,
             peer_avg_time: Some(Duration::from_millis(1)),
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() == 4, // Peer B only has piece 4
@@ -842,6 +1013,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -850,30 +1022,268 @@ mod tests {
             AcquireResult::Reserved(p) => p,
             r => panic!("Expected Reserved, got {r:?}"),
         };
-        assert_eq!(tracker.wants_chunk(p0, 0, peer(1)), WantChunk::Request);
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
         // Not the owner: stop.
-        assert_eq!(tracker.wants_chunk(p0, 0, peer(2)), WantChunk::Stop);
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(2), false), WantChunk::Stop);
         // A piece nobody holds: stop.
         let p3 = tracker.chunks().get_lengths().validate_piece_index(3).unwrap();
-        assert_eq!(tracker.wants_chunk(p3, 0, peer(1)), WantChunk::Stop);
+        assert_eq!(tracker.wants_chunk(p3, 0, peer(1), false), WantChunk::Stop);
         // After a steal the old owner stops.
         std::thread::sleep(Duration::from_millis(5));
         let r = tracker.acquire_piece(AcquireRequest {
             peer: peer(2),
             peer_avg_time: Some(Duration::from_millis(1)),
             priority_pieces: std::iter::empty(),
+            waited_pieces: &[],
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p == p0,
             can_steal: |_| true,
         });
         assert!(matches!(r, AcquireResult::Stolen { piece, .. } if piece == p0), "{r:?}");
-        assert_eq!(tracker.wants_chunk(p0, 0, peer(1)), WantChunk::Stop);
-        assert_eq!(tracker.wants_chunk(p0, 0, peer(2)), WantChunk::Request);
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(1), false), WantChunk::Stop);
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(2), false), WantChunk::Request);
         // A written chunk is skipped.
         let data = vec![0u8; 16384];
         let r = tracker.mark_chunk_downloaded(&Piece::from_data(0, 0, &data[..]));
         assert!(matches!(r, Some(ChunkMarkingResult::Completed)));
-        assert_eq!(tracker.wants_chunk(p0, 0, peer(2)), WantChunk::Skip);
+        assert_eq!(tracker.wants_chunk(p0, 0, peer(2), false), WantChunk::Skip);
+    }
+
+    // === Helpers on a waited piece ===
+
+    const PL: u32 = 4 * 16384; // 4 chunks a piece
+
+    fn multi_chunk_tracker(num_pieces: u32) -> (PieceTracker, FileInfos) {
+        let total_length = PL as u64 * num_pieces as u64;
+        let lengths = Lengths::new(total_length, PL).unwrap();
+        let bf_len = lengths.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        for i in 0..num_pieces as usize {
+            selected.set(i, true);
+        }
+        let file_infos = vec![crate::file_info::FileInfo {
+            relative_filename: "test.dat".into(),
+            offset_in_torrent: 0,
+            len: total_length,
+            piece_range: 0..num_pieces,
+            attrs: Default::default(),
+        }];
+        let ct = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        (PieceTracker::new(ct), file_infos)
+    }
+
+    fn acquire(
+        t: &mut PieceTracker,
+        fi: &FileInfos,
+        who: PeerHandle,
+        waited: &[ValidPieceIndex],
+        avg: Option<Duration>,
+    ) -> AcquireResult {
+        let fp = make_default_file_priorities(fi);
+        t.acquire_piece(AcquireRequest {
+            peer: who,
+            peer_avg_time: avg,
+            priority_pieces: std::iter::empty(),
+            waited_pieces: waited,
+            file_priorities: &fp,
+            file_infos: fi,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        })
+    }
+
+    fn write_chunk(t: &mut PieceTracker, piece: u32, chunk: u32) -> Option<ChunkMarkingResult> {
+        let data = vec![0u8; 16384];
+        t.mark_chunk_downloaded(&Piece::from_data(piece, chunk * 16384, &data[..]))
+    }
+
+    fn piece0(t: &mut PieceTracker, fi: &FileInfos) -> ValidPieceIndex {
+        match acquire(t, fi, peer(1), &[], None) {
+            AcquireResult::Reserved(p) if p.get() == 0 => p,
+            r => panic!("Expected Reserved(0), got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn test_helper_only_for_a_waited_piece() {
+        let (mut t, fi) = multi_chunk_tracker(5);
+        let p0 = piece0(&mut t, &fi);
+        // Nobody waits: peer 2 gets a piece of its own.
+        match acquire(&mut t, &fi, peer(2), &[], None) {
+            AcquireResult::Reserved(p) => assert_ne!(p, p0),
+            r => panic!("Expected Reserved, got {r:?}"),
+        }
+        // A reader waits on piece 0: peer 3 helps.
+        assert!(matches!(acquire(&mut t, &fi, peer(3), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        // The owner is not its own helper; a helper is not added twice.
+        assert!(!matches!(acquire(&mut t, &fi, peer(1), &[p0], None), AcquireResult::Helping(_)));
+        assert!(!matches!(acquire(&mut t, &fi, peer(3), &[p0], None), AcquireResult::Helping(_)));
+        assert_eq!(t.get_inflight(p0).unwrap().helpers, vec![peer(3)]);
+        // A waited piece nobody holds is not "helped": it is reserved as usual.
+        let p4 = t.chunks().get_lengths().validate_piece_index(4).unwrap();
+        let (mut t2, fi2) = multi_chunk_tracker(5);
+        assert!(matches!(acquire(&mut t2, &fi2, peer(1), &[p4], None), AcquireResult::Reserved(_)));
+    }
+
+    #[test]
+    fn test_helpers_capped() {
+        let (mut t, fi) = multi_chunk_tracker(8);
+        let p0 = piece0(&mut t, &fi);
+        for i in 0..MAX_HELPERS as u8 {
+            assert!(matches!(acquire(&mut t, &fi, peer(2 + i), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        }
+        match acquire(&mut t, &fi, peer(9), &[p0], None) {
+            AcquireResult::Reserved(p) => assert_ne!(p, p0),
+            r => panic!("Expected Reserved elsewhere, got {r:?}"),
+        }
+        assert_eq!(t.get_inflight(p0).unwrap().helpers.len(), MAX_HELPERS);
+    }
+
+    #[test]
+    fn test_wants_chunk_keeps_owner_and_helpers_disjoint() {
+        let (mut t, fi) = multi_chunk_tracker(5);
+        let p0 = piece0(&mut t, &fi);
+        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        // Owner forward, helper backward.
+        assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
+        assert_eq!(t.wants_chunk(p0, 3, peer(2), false), WantChunk::Request);
+        assert_eq!(t.wants_chunk(p0, 2, peer(2), false), WantChunk::Request);
+        // Asked by the other: skipped.
+        assert_eq!(t.peek_chunk(p0, 2, peer(1), false), WantChunk::Skip);
+        assert_eq!(t.wants_chunk(p0, 0, peer(2), false), WantChunk::Skip);
+        assert_eq!(t.wants_chunk(p0, 1, peer(1), false), WantChunk::Request);
+        // Written: skipped, in both passes.
+        assert!(matches!(write_chunk(&mut t, 0, 3), Some(ChunkMarkingResult::NotCompleted)));
+        assert_eq!(t.wants_chunk(p0, 3, peer(1), true), WantChunk::Skip);
+        // Endgame: asked by the owner, not written: the helper may ask too.
+        assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Request);
+        // Not a contributor: stop.
+        assert_eq!(t.wants_chunk(p0, 1, peer(7), false), WantChunk::Stop);
+        // A piece that never had helpers has no endgame pass.
+        let p_other = match acquire(&mut t, &fi, peer(5), &[], None) {
+            AcquireResult::Reserved(p) => p,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(t.wants_chunk(p_other, 0, peer(5), true), WantChunk::Stop);
+        assert_eq!(t.wants_chunk(p_other, 0, peer(5), false), WantChunk::Request);
+    }
+
+    #[test]
+    fn test_owner_death_promotes_a_helper_and_keeps_chunks() {
+        let (mut t, fi) = multi_chunk_tracker(5);
+        let p0 = piece0(&mut t, &fi);
+        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert!(matches!(acquire(&mut t, &fi, peer(3), &[p0], None), AcquireResult::Helping(_)));
+        assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
+        assert_eq!(t.wants_chunk(p0, 3, peer(2), false), WantChunk::Request);
+        write_chunk(&mut t, 0, 3);
+        assert_eq!(t.release_pieces_owned_by(peer(1)), 1);
+        let info = t.get_inflight(p0).unwrap();
+        assert_eq!(info.peer, peer(2));
+        assert_eq!(info.helpers, vec![peer(3)]);
+        // The written chunk is kept; the dead owner's request is forgotten.
+        assert!(t.chunks().is_chunk_downloaded(p0, 3));
+        assert_eq!(t.peek_chunk(p0, 0, peer(2), false), WantChunk::Request);
+        // The next contributor asking for work walks the piece again, once.
+        assert!(matches!(acquire(&mut t, &fi, peer(3), &[], None), AcquireResult::Helping(p) if p == p0));
+        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[], None), AcquireResult::Helping(_)));
+        // A helper dying leaves the owner alone.
+        assert_eq!(t.release_pieces_owned_by(peer(3)), 1);
+        assert!(t.get_inflight(p0).unwrap().helpers.is_empty());
+        // The last one dying requeues the piece (chunks forgotten, as before), and the piece
+        // peer 2 reserved just above.
+        assert_eq!(t.release_pieces_owned_by(peer(2)), 2);
+        assert!(!t.is_inflight(p0));
+        assert!(!t.chunks().is_chunk_downloaded(p0, 3));
+    }
+
+    #[test]
+    fn test_take_inflight_names_contributors() {
+        let (mut t, fi) = multi_chunk_tracker(5);
+        let p0 = piece0(&mut t, &fi);
+        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        let taken = t.take_inflight(p0).unwrap();
+        assert_eq!(taken.contributors, vec![peer(1), peer(2)]);
+        assert!(taken.shared);
+        let p1 = match acquire(&mut t, &fi, peer(1), &[], None) {
+            AcquireResult::Reserved(p) => p,
+            r => panic!("{r:?}"),
+        };
+        let taken = t.take_inflight(p1).unwrap();
+        assert_eq!(taken.contributors, vec![peer(1)]);
+        assert!(!taken.shared);
+    }
+
+    #[test]
+    fn test_shared_hash_failure_makes_the_piece_single_source() {
+        let (mut t, fi) = multi_chunk_tracker(5);
+        let p0 = piece0(&mut t, &fi);
+        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        for c in 0..4 {
+            write_chunk(&mut t, 0, c);
+        }
+        let taken = t.take_inflight(p0).unwrap();
+        assert!(taken.shared);
+        t.mark_shared_piece_hash_failed(p0);
+        assert!(!t.chunks().is_piece_have(p0));
+        assert!(!t.chunks().is_chunk_downloaded(p0, 0));
+        // Requeued: reserved again first, but nobody may help with it now.
+        assert!(matches!(acquire(&mut t, &fi, peer(1), &[p0], None), AcquireResult::Reserved(p) if p == p0));
+        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+    }
+
+    #[test]
+    fn test_steal_with_helpers() {
+        let (mut t, fi) = multi_chunk_tracker(1);
+        let p0 = piece0(&mut t, &fi);
+        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(_)));
+        assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
+        std::thread::sleep(Duration::from_millis(5));
+        // A third peer steals from the owner: the helper stays, the old owner stops, the old
+        // owner's requests are forgotten.
+        match acquire(&mut t, &fi, peer(3), &[], Some(Duration::from_millis(1))) {
+            AcquireResult::Stolen { piece, from_peer } => {
+                assert_eq!(piece, p0);
+                assert_eq!(from_peer, peer(1));
+            }
+            r => panic!("Expected Stolen, got {r:?}"),
+        }
+        let info = t.get_inflight(p0).unwrap();
+        assert_eq!(info.peer, peer(3));
+        assert_eq!(info.helpers, vec![peer(2)]);
+        assert_eq!(t.wants_chunk(p0, 1, peer(1), false), WantChunk::Stop);
+        assert_eq!(t.peek_chunk(p0, 0, peer(3), false), WantChunk::Request);
+        // A helper that steals becomes the owner, and is not its own helper.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(2), &[], Some(Duration::from_millis(1))),
+            AcquireResult::Stolen { from_peer, .. } if from_peer == peer(3)
+        ));
+        let info = t.get_inflight(p0).unwrap();
+        assert_eq!(info.peer, peer(2));
+        assert!(info.helpers.is_empty());
+    }
+
+    #[test]
+    fn test_a_piece_being_hashed_is_not_handed_out_by_priority() {
+        let (mut t, fi) = multi_chunk_tracker(3);
+        let p0 = piece0(&mut t, &fi);
+        t.take_inflight(p0).unwrap();
+        let fp = make_default_file_priorities(&fi);
+        let r = t.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: None,
+            priority_pieces: vec![p0].into_iter(),
+            waited_pieces: &[p0],
+            file_priorities: &fp,
+            file_infos: &fi,
+            peer_has_piece: |p| p == p0,
+            can_steal: |_| true,
+        });
+        assert!(matches!(r, AcquireResult::NoneAvailable), "{r:?}");
+        t.mark_piece_hash_failed(p0);
+        assert!(matches!(acquire(&mut t, &fi, peer(2), &[], None), AcquireResult::Reserved(p) if p == p0));
     }
 }
