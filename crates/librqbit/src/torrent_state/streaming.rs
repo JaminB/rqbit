@@ -134,6 +134,13 @@ impl TorrentStreams {
         }
     }
 
+    /// A seek abandons any pending read: its waker no longer marks a piece as waited on.
+    fn on_seek(&self, stream_id: StreamId) {
+        if let Some(mut s) = self.streams.get_mut(&stream_id) {
+            s.value_mut().waker = None;
+        }
+    }
+
     fn drop_stream(&self, stream_id: StreamId) -> Option<StreamState> {
         debug!(stream_id, "dropping stream");
         self.streams.remove(&stream_id).map(|s| s.1)
@@ -283,6 +290,7 @@ impl AsyncSeek for FileStream {
         }
 
         self.as_mut().set_position(map_io_err!(new_pos.try_into())?);
+        self.streams.on_seek(self.stream_id);
         debug!(stream_id = self.stream_id, position = self.position, "seek");
         Ok(())
     }
@@ -420,5 +428,31 @@ impl FileStream {
 
     pub fn len(&self) -> u64 {
         self.file_len
+    }
+}
+
+#[cfg(test)]
+mod waited_tests {
+    use super::*;
+
+    /// A read abandoned by a seek does not make the new position's piece look waited on.
+    #[test]
+    fn a_seek_clears_the_waker() {
+        let streams = TorrentStreams::default();
+        let lengths = Lengths::new(8 * 16384, 4 * 16384).unwrap();
+        streams.streams.insert(
+            0,
+            StreamState {
+                file_id: 0,
+                file_len: 8 * 16384,
+                file_abs_offset: 0,
+                position: 0,
+                waker: None,
+            },
+        );
+        assert!(streams.register_waker(0, std::task::Waker::noop().clone()));
+        assert_eq!(streams.iter_waited_pieces(&lengths).count(), 1);
+        streams.on_seek(0);
+        assert_eq!(streams.iter_waited_pieces(&lengths).count(), 0);
     }
 }
