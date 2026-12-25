@@ -1779,7 +1779,7 @@ impl PeerHandler {
             'piece: for endgame in [false, true] {
                 let n = chunks.len();
                 for k in 0..n {
-                    let chunk = chunks[if helping { n - 1 - k } else { k }];
+                    let chunk = chunks[walk_index(n, k, helping)];
                     // A read waits on another piece this peer could help with: switch to it now
                     // (what was asked of this piece is still coming), and walk this one later.
                     if !helping && let Some(w) = self.switch_to_help(next)? {
@@ -2118,25 +2118,20 @@ impl PeerHandler {
 
             // Nobody's requests for this piece are needed any more, the completer's own leftovers
             // (endgame duplicates) included.
-            for c in taken.contributors.iter() {
-                state.peers.with_live_mut(*c, "cancel_on_complete", |live| {
-                    live.cancel_inflight_requests_for_piece(chunk_info.piece_index);
-                });
-            }
+            state
+                .peers
+                .cancel_piece_requests(&taken.contributors, chunk_info.piece_index);
 
             // A helper may still be writing a chunk of this piece (it passed the in-flight check
             // before take_inflight): wait for every such write to end before hashing. New writers
             // see the piece is not in flight and drop their chunk.
-            let checked = {
-                let _w = state
-                    .per_piece_locks
-                    .get(piece.index as usize)
-                    .map(|l| l.write());
-                state
-                    .file_ops()
-                    .check_piece(chunk_info.piece_index)
-                    .with_context(|| format!("error checking piece={index}"))?
-            };
+            let checked =
+                under_piece_write_lock(state.per_piece_locks.get(piece.index as usize), || {
+                    state
+                        .file_ops()
+                        .check_piece(chunk_info.piece_index)
+                        .with_context(|| format!("error checking piece={index}"))
+                })?;
 
             match checked {
                 true => {
@@ -2171,10 +2166,7 @@ impl PeerHandler {
                         Ordering::Relaxed,
                     );
 
-                    // Per-peer piece counters (not for a shared piece: the time is not one peer's).
-                    if !taken.shared {
-                        counters.on_piece_completed(piece_len, full_piece_download_time);
-                    }
+                    credit_piece_time(counters, taken.shared, piece_len, full_piece_download_time);
                     state.peers.reset_peer_backoff(addr);
 
                     trace!(piece = index, "successfully downloaded and verified");
@@ -2328,4 +2320,74 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+/// The k-th chunk to look at of a piece of `n` chunks: the owner walks forward, a helper backward,
+/// so they meet once.
+fn walk_index(n: usize, k: usize, helping: bool) -> usize {
+    if helping { n - 1 - k } else { k }
+}
+
+/// Run `f` (the hash check) under the piece's write lock: a helper that passed the in-flight check
+/// before the piece was taken may still be writing a chunk of it; wait for every such write.
+fn under_piece_write_lock<R>(lock: Option<&RwLock<()>>, f: impl FnOnce() -> R) -> R {
+    let _w = lock.map(|l| l.write());
+    f()
+}
+
+/// Per-peer piece time: not for a shared piece (the time is not one peer's).
+fn credit_piece_time(counters: &AtomicPeerCounters, shared: bool, piece_len: u64, t: Duration) {
+    if !shared {
+        counters.on_piece_completed(piece_len, t);
+    }
+}
+
+#[cfg(test)]
+mod helper_seam_tests {
+    use super::*;
+
+    #[test]
+    fn owner_walks_forward_helper_backward() {
+        assert_eq!(
+            (0..4).map(|k| walk_index(4, k, false)).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            (0..4).map(|k| walk_index(4, k, true)).collect::<Vec<_>>(),
+            [3, 2, 1, 0]
+        );
+    }
+
+    #[test]
+    fn the_hash_check_waits_for_a_writer_of_the_piece() {
+        let lock = std::sync::Arc::new(RwLock::new(()));
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = lock.read();
+        let (l, r) = (lock.clone(), ran.clone());
+        let t = std::thread::spawn(move || {
+            under_piece_write_lock(Some(&l), || {
+                r.store(true, std::sync::atomic::Ordering::SeqCst)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "hashed during a chunk write"
+        );
+        drop(writer);
+        t.join().unwrap();
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_shared_piece_gives_no_piece_time() {
+        let c = AtomicPeerCounters::default();
+        credit_piece_time(&c, true, 1 << 20, Duration::from_secs(1));
+        assert_eq!(c.average_piece_download_time(), None);
+        credit_piece_time(&c, false, 1 << 20, Duration::from_secs(1));
+        assert_eq!(
+            c.average_piece_download_time(),
+            Some(Duration::from_secs(1))
+        );
+    }
 }

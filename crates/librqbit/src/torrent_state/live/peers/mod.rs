@@ -159,6 +159,16 @@ impl PeerStates {
         Some(prev)
     }
 
+    /// A piece completed: nobody's requests for it are needed any more (the completer's own
+    /// leftover duplicates included). Sends Cancel for each.
+    pub(crate) fn cancel_piece_requests(&self, peers: &[PeerHandle], piece: ValidPieceIndex) {
+        for &p in peers {
+            self.with_live_mut(p, "cancel_on_complete", |live| {
+                live.cancel_inflight_requests_for_piece(piece);
+            });
+        }
+    }
+
     pub(crate) fn on_steal(
         &self,
         from_peer: SocketAddr,
@@ -225,6 +235,76 @@ mod tests {
             peers.stats().live_seeders,
             peers.session_stats.snapshot().live_seeders,
         )
+    }
+
+    fn chunks_of(piece: u32) -> Vec<librqbit_core::lengths::ChunkInfo> {
+        let l = librqbit_core::lengths::Lengths::new(4 * 4 * 16384, 4 * 16384).unwrap();
+        l.iter_chunk_infos(l.validate_piece_index(piece).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn completion_cancels_every_contributors_requests_for_the_piece() {
+        let peers = make_peer_states();
+        let (a, mut rx_a) = add_live_peer(&peers, "127.0.0.1:1001");
+        let (b, mut rx_b) = add_live_peer(&peers, "127.0.0.1:1002");
+        for c in chunks_of(0).into_iter().chain(chunks_of(1)) {
+            peers.with_live_mut(a, "t", |l| l.add_inflight_request(c));
+        }
+        for c in chunks_of(0) {
+            peers.with_live_mut(b, "t", |l| l.add_inflight_request(c));
+        }
+        let p0 = chunks_of(0)[0].piece_index;
+        peers.cancel_piece_requests(&[a, b], p0);
+        let left = |x| {
+            peers
+                .with_live(x, |l| l.inflight_requests().count())
+                .unwrap()
+        };
+        assert_eq!((left(a), left(b)), (4, 0), "piece 1's requests stay");
+        let cancels = |rx: &mut PeerRx| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|m| {
+                    matches!(
+                        m,
+                        crate::peer_connection::WriterRequest::Message(
+                            peer_binary_protocol::Message::Cancel(_)
+                        )
+                    )
+                })
+                .count()
+        };
+        assert_eq!((cancels(&mut rx_a), cancels(&mut rx_b)), (4, 4));
+    }
+
+    #[test]
+    fn a_choke_forgets_our_requests_and_tolerates_their_late_chunks() {
+        let peers = make_peer_states();
+        let (a, mut rx) = add_live_peer(&peers, "127.0.0.1:1003");
+        for c in chunks_of(0) {
+            peers.with_live_mut(a, "t", |l| l.add_inflight_request(c));
+        }
+        peers.with_live_mut(a, "t", |l| l.forget_inflight_requests_on_choke());
+        assert_eq!(
+            peers.with_live(a, |l| l.inflight_requests().count()),
+            Some(0)
+        );
+        // No Cancel was sent (the remote dropped them).
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|m| !matches!(
+            m,
+            crate::peer_connection::WriterRequest::Message(peer_binary_protocol::Message::Cancel(
+                _
+            ))
+        )));
+        // A chunk that still comes is a late one, not a protocol error.
+        let c = chunks_of(0)[2];
+        let r = peers
+            .with_live_mut(a, "t", |l| l.remove_inflight_request(&c))
+            .unwrap();
+        assert!(matches!(
+            r,
+            super::super::peer::RemoveInflightRequestResult::LateCanceled
+        ));
     }
 
     #[test]
