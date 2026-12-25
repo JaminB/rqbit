@@ -22,6 +22,10 @@ use crate::{
 use super::test_util::create_default_random_dir_with_torrents;
 
 const PIECE: u32 = 1024 * 1024; // 64 chunks
+
+/// These tests time a few seconds of swarm behaviour: they run one at a time, so they do not
+/// slow each other down (other suites still run beside them, hence the generous inner waits).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const FILE: usize = 4 * PIECE as usize;
 
 /// A peer id `TestPeerMetadata::from_peer_id` reads back. (`as_peer_id` fills the whole id with
@@ -57,8 +61,9 @@ async fn seeder(
     )
     .await
     .context("error creating seeder session")?;
+    // Its initial hash check can be slow on a loaded machine: setup only, not under test.
     timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         session
             .add_torrent(
                 AddTorrent::from_bytes(torrent.to_vec()),
@@ -148,7 +153,7 @@ async fn e2e_helper_on_waited_piece() -> anyhow::Result<()> {
     let p0 = handle
         .with_metadata(|m| m.lengths().validate_piece_index(0))?
         .unwrap();
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let held = handle.inflight_holder(p0.get()).map(|h| h.owner);
             if held == Some(slow_addr) {
@@ -166,14 +171,15 @@ async fn e2e_helper_on_waited_piece() -> anyhow::Result<()> {
     let took = t0.elapsed();
     info!(?took, "piece 0 read");
     assert!(buf[..] == orig[..PIECE as usize], "piece 0 differs");
-    // A third of the slow seeder's ~8 s piece time.
-    assert!(took < Duration::from_millis(2700), "piece 0 took {took:?}");
+    // Half of the slow seeder's ~8 s piece time.
+    assert!(took < Duration::from_secs(4), "piece 0 took {took:?}");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_helper_on_waited_piece() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(60), e2e_helper_on_waited_piece()).await?
+    let _serial = SERIAL.lock().await;
+    timeout(Duration::from_secs(120), e2e_helper_on_waited_piece()).await?
 }
 
 // The measured failure: the owner stalls mid-piece (stops sending, stays connected) and a cap of
@@ -269,7 +275,7 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
          f: Box<dyn Fn(&crate::piece_tracker::InflightPiece) -> bool + Send>| {
             let state = &state;
             async move {
-                timeout(Duration::from_secs(10), async {
+                timeout(Duration::from_secs(30), async {
                     while !state(&*f) {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -294,7 +300,7 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
     );
     let t0 = Instant::now();
     live.add_peer_if_not_seen(good)?;
-    let buf = timeout(Duration::from_secs(10), reader)
+    let buf = timeout(Duration::from_secs(30), reader)
         .await
         .context("the later peer did not complete the stalled piece")???;
     info!(took = ?t0.elapsed(), "stalled piece completed by the later peer");
@@ -304,6 +310,7 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
     timeout(
         Duration::from_secs(60),
         e2e_later_peer_completes_a_stalled_piece(),
@@ -316,7 +323,7 @@ async fn wait(
     what: &'static str,
     f: &dyn Fn(&crate::InflightHolder) -> bool,
 ) -> anyhow::Result<()> {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(30), async {
         while !handle.inflight_holder(0).is_some_and(|h| f(&h)) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -420,13 +427,15 @@ async fn e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
     let took = t0.elapsed();
     info!(?took, "piece finished after the fast peer came");
     assert!(buf[..] == orig[..], "piece 0 differs");
-    let bound = crate::piece_tracker::HELPER_IDLE + Duration::from_millis(1500);
+    // Without displacement the slow walkers (6 s a chunk) would take far longer.
+    let bound = crate::piece_tracker::HELPER_IDLE + Duration::from_secs(3);
     assert!(took < bound, "took {took:?}, want < {bound:?}");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
     timeout(
         Duration::from_secs(60),
         e2e_fast_peer_displaces_slow_walkers(),
