@@ -1840,22 +1840,12 @@ impl PeerHandler {
                             live.add_inflight_request(chunk)
                         }) {
                         Some(true) => {}
-                        // Our own queue refused it (asked before): it did not go out now, so it
-                        // is not recorded as asked by us.
-                        Some(false) if endgame => {
-                            self.state.lock_write("unask").get_pieces_mut()?.unask(
-                                next,
-                                chunk.chunk_index,
-                                handle,
-                            );
-                            continue;
-                        }
+                        // Our own queue refused it: the request is still outstanding with this
+                        // peer (requests a choke dropped are cleared on choke), so the ask stays
+                        // recorded as ours. Un-recording it made a stalled peer re-ask its own
+                        // outstanding requests again and again.
+                        Some(false) if endgame => continue,
                         Some(false) => {
-                            self.state.lock_write("unask").get_pieces_mut()?.unask(
-                                next,
-                                chunk.chunk_index,
-                                handle,
-                            );
                             // This request was already in-flight for this peer for this chunk.
                             // This might happen in theory, but not very likely.
                             //

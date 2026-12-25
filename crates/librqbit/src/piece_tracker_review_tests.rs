@@ -275,8 +275,10 @@ fn r2_endgame_leaves_a_healthy_owners_chunks_alone() {
     assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Request);
     assert_eq!(t.wants_chunk(p0, 0, peer(3), true), WantChunk::Skip);
     // A walker that went idle too has its chunks duplicated.
-    t.inflight.get_mut(&p0).unwrap().contributors[0].last_chunk_at =
-        Instant::now() - Duration::from_secs(HELPER_IDLE.as_secs() + 1);
+    let old = Instant::now() - Duration::from_secs(HELPER_IDLE.as_secs() + 1);
+    let c = &mut t.inflight.get_mut(&p0).unwrap().contributors[0];
+    c.last_chunk_at = old;
+    c.delivered_at = old;
     assert_eq!(t.wants_chunk(p0, 0, peer(3), true), WantChunk::Request);
 }
 
@@ -373,9 +375,104 @@ fn n_promotion_prefers_a_delivering_contributor() {
     let old = Instant::now() - Duration::from_secs(60);
     for c in &mut t.inflight.get_mut(&p0).unwrap().contributors {
         c.last_chunk_at = old;
+        c.delivered_at = old;
     }
     // d delivers now; w walks but delivered nothing for long.
     let _ = write_by(&mut t, p0.get(), 2, d);
     t.release_pieces_owned_by(o);
     assert_eq!(t.get_inflight(p0).unwrap().peer, d);
+}
+
+/// After S3 the endgame leaves a delivering peer's asks alone, so a walk can end with chunks
+/// outstanding that later go stale (their asker stops). A peer whose walk ended with no progress
+/// since must still be let back in for them, and so must the owner of the waited piece.
+#[test]
+fn s3_stale_asks_let_a_finished_walker_back_in() {
+    let (mut t, fi) = tracker(3);
+    let (o, s, g) = (peer(1), peer(2), peer(3));
+    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, o, &[]) else {
+        panic!()
+    };
+    assert_eq!(t.wants_chunk(p0, 0, o, false), WantChunk::Request);
+    assert_eq!(t.wants_chunk(p0, 1, o, false), WantChunk::Request);
+    let _ = write_by(&mut t, p0.get(), 0, o);
+    let _ = write_by(&mut t, p0.get(), 1, o);
+    // s asks chunk 3 and stalls; g asks and writes chunk 2; both walks end.
+    assert!(matches!(acquire(&mut t, &fi, s, &[p0]), AcquireResult::Helping(x) if x == p0));
+    assert_eq!(t.wants_chunk(p0, 3, s, false), WantChunk::Request);
+    t.walk_ended(p0, s);
+    assert!(matches!(acquire(&mut t, &fi, g, &[p0]), AcquireResult::Helping(x) if x == p0));
+    assert_eq!(t.wants_chunk(p0, 2, g, false), WantChunk::Request);
+    let _ = write_by(&mut t, p0.get(), 2, g);
+    t.walk_ended(p0, g);
+    // While s may still deliver, nothing to do for g: not let back in.
+    let r = acquire(&mut t, &fi, g, &[p0]);
+    assert!(!matches!(r, AcquireResult::Helping(x) if x == p0), "{r:?}");
+    let AcquireResult::Reserved(other) = r else {
+        panic!("{r:?}")
+    };
+    t.inflight.remove(&other);
+    t.rewalk.clear();
+    // s is now idle past HELPER_IDLE: its chunk is g's (and the owner's) to fetch.
+    let old = Instant::now() - HELPER_IDLE - Duration::from_secs(1);
+    for c in &mut t.inflight.get_mut(&p0).unwrap().contributors {
+        c.last_chunk_at = old;
+        c.delivered_at = old;
+    }
+    // ... but not s itself, which stalled with its own ask outstanding (no progress since its
+    // walk ended, so only the stale-work rule could let it in).
+    let info = t.inflight.get_mut(&p0).unwrap();
+    let w = info.written;
+    info.contributors
+        .iter_mut()
+        .find(|c| c.peer == s)
+        .unwrap()
+        .ended_at_written = w;
+    let r = acquire(&mut t, &fi, s, &[p0]);
+    assert!(
+        !matches!(r, AcquireResult::Helping(x) if x == p0),
+        "stalled: {r:?}"
+    );
+    if let AcquireResult::Reserved(x) = r {
+        t.inflight.remove(&x);
+    }
+    t.rewalk.clear();
+    assert!(matches!(acquire(&mut t, &fi, g, &[p0]), AcquireResult::Helping(x) if x == p0));
+    assert_eq!(t.wants_chunk(p0, 3, g, true), WantChunk::Request);
+    t.walk_ended(p0, g);
+    t.unask(p0, 3, g);
+    t.rewalk.clear();
+    let r = acquire(&mut t, &fi, o, &[p0]);
+    assert!(
+        matches!(r, AcquireResult::Helping(x) if x == p0),
+        "owner: {r:?}"
+    );
+}
+
+/// One walk takes over only a share of the chunks another peer asked (an idle owner's here), so
+/// several walkers split them and one stalled walker does not hold them all.
+#[test]
+fn s3_one_walk_takes_over_only_a_share() {
+    let (mut t, fi) = tracker(3);
+    let (o, h) = (peer(1), peer(2));
+    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, o, &[]) else {
+        panic!()
+    };
+    for c in 0..4 {
+        assert_eq!(t.wants_chunk(p0, c, o, false), WantChunk::Request);
+    }
+    backdate_owner(&mut t, p0, 10);
+    assert!(matches!(acquire(&mut t, &fi, h, &[p0]), AcquireResult::Helping(x) if x == p0));
+    let share = takeover_share(4);
+    let asked: u32 = (0..4)
+        .rev()
+        .map(|c| u32::from(t.wants_chunk(p0, c, h, false) == WantChunk::Request))
+        .sum();
+    assert_eq!(asked, share);
+    // A second walker takes the next share.
+    assert!(matches!(acquire(&mut t, &fi, peer(3), &[p0]), AcquireResult::Helping(x) if x == p0));
+    let asked3: u32 = (0..4)
+        .map(|c| u32::from(t.wants_chunk(p0, c, peer(3), false) == WantChunk::Request))
+        .sum();
+    assert_eq!(asked3, share.min(4 - share));
 }
