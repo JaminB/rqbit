@@ -2072,7 +2072,17 @@ impl PeerHandler {
                         debug!("piece={} was done by someone else, ignoring", piece.index);
                         return Ok(());
                     }
-                    Some(ChunkMarkingResult::NotCompleted) => None,
+                    Some(ChunkMarkingResult::NotCompleted) => {
+                        // Progress on a helped piece lets its finished walkers in again (a walk
+                        // takes over only a share of stale chunks): wake the idle requesters.
+                        if g.get_pieces()?
+                            .get_inflight(chunk_info.piece_index)
+                            .is_some_and(|i| i.shared)
+                        {
+                            state.new_pieces_notify.notify_waiters();
+                        }
+                        None
+                    }
                     None => {
                         anyhow::bail!(
                             "bogus data received: {:?}, cannot map this to a chunk, dropping peer",

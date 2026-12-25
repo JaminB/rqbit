@@ -442,3 +442,96 @@ async fn test_e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
     )
     .await?
 }
+
+// A read that starts waiting wakes the idle peers at once: a peer that found nothing to do and
+// sleeps (5 s while no read waits) helps with the waited piece right away instead of after its
+// sleep. The owner stalls (and is idle) first, so its chunks are the helper's to take.
+async fn e2e_a_read_starting_to_wait_wakes_idle_peers() -> anyhow::Result<()> {
+    setup_test_logging();
+    let files = create_default_random_dir_with_torrents(1, PIECE as usize, Some("test_e2e_wake"));
+    let torrent = create_torrent(
+        files.path(),
+        CreateTorrentOptions {
+            name: None,
+            piece_length: Some(PIECE),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let bytes = torrent.as_bytes()?;
+    let slow_meta = TestPeerMetadata {
+        server_id: 0,
+        max_random_sleep_ms: 0,
+        stall_after_chunks: 8,
+        delay_per_chunk: 0,
+    };
+    let (_s, slow) = seeder(files.path(), &bytes, 16061, slow_meta).await?;
+    let (_g, good) = seeder(files.path(), &bytes, 16062, TestPeerMetadata::good()).await?;
+    let client_dir = TempDir::with_prefix("test_e2e_wake_client")?;
+    let client = Session::new_with_opts(
+        client_dir.path().into(),
+        crate::SessionOptions {
+            dht: None,
+            persistence: None,
+            peer_id: Some(TestPeerMetadata::good().as_peer_id()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = client
+        .add_torrent(
+            AddTorrent::from_bytes(bytes.clone()),
+            Some(crate::AddTorrentOptions {
+                paused: false,
+                initial_peers: Some(vec![slow]),
+                // The stalled owner stays connected (see the stalled-piece test).
+                peer_opts: Some(crate::PeerConnectionOptions {
+                    read_write_timeout: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    handle.wait_until_initialized().await?;
+    let live = handle.live().context("not live")?;
+    wait(&handle, "the owner holds piece 0 and is idle", &|h| {
+        h.owner == slow
+            && h.owner_delivered == 8
+            && h.owner_idle > crate::piece_tracker::HELPER_IDLE
+    })
+    .await?;
+    // The good peer connects, finds nothing to do (the only piece is in flight) and sleeps.
+    live.add_peer_if_not_seen(good)?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        handle
+            .inflight_holder(0)
+            .is_some_and(|h| h.walkers.is_empty())
+    );
+    // Now a read starts waiting on piece 0.
+    let t0 = Instant::now();
+    let mut stream = handle.clone().stream(0).await?;
+    let mut buf = vec![0u8; PIECE as usize];
+    timeout(Duration::from_secs(30), stream.read_exact(&mut buf)).await??;
+    let took = t0.elapsed();
+    info!(?took, "read after waking the idle peer");
+    assert!(
+        took < Duration::from_secs(2),
+        "took {took:?}: the idle peer slept on"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_a_read_starting_to_wait_wakes_idle_peers() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(120),
+        e2e_a_read_starting_to_wait_wakes_idle_peers(),
+    )
+    .await?
+}
