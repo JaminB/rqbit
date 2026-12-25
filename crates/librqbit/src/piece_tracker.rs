@@ -248,10 +248,12 @@ impl PieceTracker {
         S: Fn(ValidPieceIndex) -> bool,
     {
         // 0a. A piece this peer contributes to whose requests were reset: walk it again.
+        // A contributor whose walk had ended rejoins only under the cap.
         let again = self.rewalk.iter().copied().find(|p| {
-            self.inflight
-                .get(p)
-                .is_some_and(|i| i.is_contributor(req.peer))
+            self.inflight.get(p).is_some_and(|i| {
+                i.may_walk(req.peer)
+                    || (i.is_contributor(req.peer) && i.walking() < MAX_HELPERS)
+            })
         });
         if let Some(piece) = again {
             self.rewalk.remove(&piece);
@@ -1481,6 +1483,29 @@ mod tests {
         // A written chunk written again (duplicate) is not progress.
         write_chunk(&mut t, 0, 1);
         assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+    }
+
+    #[test]
+    fn test_rewalk_keeps_the_cap() {
+        let (mut t, fi) = multi_chunk_tracker(8);
+        let p0 = piece0(&mut t, &fi);
+        // peer(2) and peer(6) help and end their walks, then three more fill the cap.
+        for i in [2, 6] {
+            assert!(matches!(acquire(&mut t, &fi, peer(i), &[p0], None), AcquireResult::Helping(_)));
+            t.walk_ended(p0, peer(i));
+        }
+        for i in 3..6 {
+            assert!(matches!(acquire(&mut t, &fi, peer(i), &[p0], None), AcquireResult::Helping(_)));
+        }
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
+        // A finished contributor dies: the piece is to be walked again, but the cap is full.
+        t.release_pieces_owned_by(peer(6));
+        assert!(!matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
+        // A walker ends: now the finished contributor may walk again.
+        t.walk_ended(p0, peer(5));
+        assert!(matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0));
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
     }
 
     #[test]
