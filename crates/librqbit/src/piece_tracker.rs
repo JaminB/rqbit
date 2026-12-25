@@ -138,7 +138,9 @@ impl InflightPiece {
         while self.contributors.len() > MAX_CONTRIBUTORS {
             match self.contributors.iter().position(|x| !x.walking) {
                 Some(i) => {
-                    self.contributors.remove(i);
+                    // Its late chunks are dropped from now on: its asks do not count either.
+                    let gone = self.contributors.remove(i).peer;
+                    self.forget_asked_by(gone);
                 }
                 None => break,
             }
@@ -306,6 +308,10 @@ impl PieceTracker {
     pub fn into_chunks(mut self) -> ChunkTracker {
         // Requeue all in-flight pieces so they'll be re-downloaded on resume
         for piece in self.inflight.into_keys() {
+            self.chunks.mark_piece_broken_if_not_have(piece);
+        }
+        // And the pieces being hashed: their verdict cannot land any more.
+        for piece in self.hashing {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
@@ -696,11 +702,13 @@ impl PieceTracker {
                     requeue.push(*p);
                     continue;
                 }
-                // A walking helper first, else the most recent contributor.
+                // One that delivered within HELPER_IDLE first, else a walking helper, else the
+                // most recent contributor.
                 let i = info
                     .contributors
                     .iter()
-                    .position(|c| c.walking)
+                    .position(|c| c.last_chunk_at.elapsed() <= HELPER_IDLE && c.delivered > 0)
+                    .or_else(|| info.contributors.iter().position(|c| c.walking))
                     .unwrap_or(info.contributors.len() - 1);
                 let c = info.contributors.remove(i);
                 info.set_owner(c.peer, c.delivered);

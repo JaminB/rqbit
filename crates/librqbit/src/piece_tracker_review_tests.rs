@@ -310,3 +310,72 @@ fn s4_an_owner_switches_to_help_between_chunks() {
     assert!(!t.could_help(&[p1], peer(2), |_| true, p1));
     assert!(!t.could_help(&[p0], peer(3), |_| false, p1));
 }
+
+/// Nit: a pause while a piece is being hashed queues it again (a resumed torrent fetches it), as
+/// it does for in-flight pieces.
+#[test]
+fn n_pause_during_hashing_requeues_the_piece() {
+    let (mut t, fi) = tracker(2);
+    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, peer(1), &[]) else {
+        panic!()
+    };
+    for c in 0..4 {
+        let _ = write_by(&mut t, p0.get(), c, peer(1));
+    }
+    t.take_inflight(p0).unwrap();
+    let fp: FilePriorities = (0..fi.len()).collect();
+    let chunks = t.into_chunks();
+    assert!(chunks.iter_queued_pieces(&fp, &fi).any(|x| x == p0));
+}
+
+/// Nit: a contributor forgotten (the list is full) has its asked chunks forgotten too.
+#[test]
+fn n_a_forgotten_contributor_forgets_its_asks() {
+    let (mut t, fi) = tracker(2);
+    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, peer(1), &[]) else {
+        panic!()
+    };
+    assert!(matches!(
+        acquire(&mut t, &fi, peer(2), &[p0]),
+        AcquireResult::Helping(_)
+    ));
+    assert_eq!(t.wants_chunk(p0, 3, peer(2), false), WantChunk::Request);
+    t.walk_ended(p0, peer(2));
+    #[allow(clippy::cast_possible_truncation)]
+    for i in 0..MAX_CONTRIBUTORS as u8 {
+        let info = t.inflight.get_mut(&p0).unwrap();
+        info.remember(Contributor::walker(peer(100 + i)));
+        info.contributors.last_mut().unwrap().walking = false;
+    }
+    let info = t.get_inflight(p0).unwrap();
+    assert!(!info.is_contributor(peer(2)));
+    assert!(!info.is_asked(3));
+}
+
+/// Nit (and R5): on the owner's death the contributor that delivered within HELPER_IDLE is
+/// promoted, before a walking or a more recent one that did not.
+#[test]
+fn n_promotion_prefers_a_delivering_contributor() {
+    let (mut t, fi) = tracker(3);
+    let (o, d, w) = (peer(1), peer(2), peer(3));
+    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, o, &[]) else {
+        panic!()
+    };
+    assert!(matches!(
+        acquire(&mut t, &fi, d, &[p0]),
+        AcquireResult::Helping(_)
+    ));
+    t.walk_ended(p0, d);
+    assert!(matches!(
+        acquire(&mut t, &fi, w, &[p0]),
+        AcquireResult::Helping(_)
+    ));
+    let old = Instant::now() - Duration::from_secs(60);
+    for c in &mut t.inflight.get_mut(&p0).unwrap().contributors {
+        c.last_chunk_at = old;
+    }
+    // d delivers now; w walks but delivered nothing for long.
+    let _ = write_by(&mut t, p0.get(), 2, d);
+    t.release_pieces_owned_by(o);
+    assert_eq!(t.get_inflight(p0).unwrap().peer, d);
+}
