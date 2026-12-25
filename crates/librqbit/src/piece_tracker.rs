@@ -356,46 +356,10 @@ impl PieceTracker {
         // still written. A peer whose walk on it ended (or was displaced) walks it again only
         // once more of its chunks were written since (re-entry needs progress: no spin).
         for &piece in req.waited_pieces {
-            if self.chunks.is_piece_have(piece)
-                || self.no_share.contains(&piece)
-                || !(req.peer_has_piece)(piece)
-            {
-                continue;
+            if self.may_help(piece, req.peer, (req.peer_has_piece)(piece)) {
+                self.join_help(piece, req.peer);
+                return AcquireResult::Helping(piece);
             }
-            let Some(info) = self.inflight.get_mut(&piece) else {
-                continue;
-            };
-            if info.peer == req.peer {
-                continue;
-            }
-            let written = info.written;
-            let me = info.contributors.iter().position(|c| c.peer == req.peer);
-            if let Some(i) = me {
-                let c = &info.contributors[i];
-                if c.walking || written <= c.ended_at_written {
-                    continue;
-                }
-            }
-            if info.walking() >= MAX_HELPERS {
-                let Some(i) = info.idlest_walker() else {
-                    continue;
-                };
-                let gone = &mut info.contributors[i];
-                gone.walking = false;
-                gone.ended_at_written = written;
-                let gone = gone.peer;
-                info.forget_asked_by(gone);
-            }
-            match me {
-                Some(i) => {
-                    let c = &mut info.contributors[i];
-                    c.walking = true;
-                    c.last_chunk_at = Instant::now();
-                }
-                None => info.remember(Contributor::walker(req.peer)),
-            }
-            info.shared = true;
-            return AcquireResult::Helping(piece);
         }
 
         // 1. Try steal with 10x threshold (very slow peer)
@@ -595,6 +559,85 @@ impl PieceTracker {
         self.inflight.remove(&piece);
         self.rewalk.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
+    }
+
+    /// Whether `peer`, walking `current` (not waited on), could help a waited piece now.
+    pub fn could_help(
+        &self,
+        waited: &[ValidPieceIndex],
+        peer: PeerHandle,
+        has: impl Fn(ValidPieceIndex) -> bool,
+        current: ValidPieceIndex,
+    ) -> bool {
+        !waited.contains(&current) && waited.iter().any(|&w| self.may_help(w, peer, has(w)))
+    }
+
+    /// Join a waited piece as a walking helper, leaving `current` to be walked again later.
+    pub fn switch_to_help(
+        &mut self,
+        waited: &[ValidPieceIndex],
+        peer: PeerHandle,
+        has: impl Fn(ValidPieceIndex) -> bool,
+        current: ValidPieceIndex,
+    ) -> Option<ValidPieceIndex> {
+        if waited.contains(&current) {
+            return None;
+        }
+        let w = waited
+            .iter()
+            .copied()
+            .find(|&w| self.may_help(w, peer, has(w)))?;
+        self.join_help(w, peer);
+        // Its own piece: the rest of its chunks are asked by it once its walk on `w` ends.
+        self.rewalk.insert(current);
+        Some(w)
+    }
+
+    /// Step 0b for one waited piece: `peer` may walk it as a helper now (under the cap, or by
+    /// displacing a walker idle past HELPER_IDLE; a peer whose walk ended only after progress).
+    fn may_help(&self, piece: ValidPieceIndex, peer: PeerHandle, has: bool) -> bool {
+        if !has || self.chunks.is_piece_have(piece) || self.no_share.contains(&piece) {
+            return false;
+        }
+        let Some(info) = self.inflight.get(&piece) else {
+            return false;
+        };
+        if info.peer == peer {
+            return false;
+        }
+        if let Some(c) = info.contributors.iter().find(|c| c.peer == peer)
+            && (c.walking || info.written <= c.ended_at_written)
+        {
+            return false;
+        }
+        info.walking() < MAX_HELPERS || info.idlest_walker().is_some()
+    }
+
+    /// Make `peer` a walking helper of `piece` (checked with [`Self::may_help`]). At the cap the
+    /// walker idle longest is displaced: its asks are re-askable, its late chunks still written.
+    fn join_help(&mut self, piece: ValidPieceIndex, peer: PeerHandle) {
+        let Some(info) = self.inflight.get_mut(&piece) else {
+            return;
+        };
+        let written = info.written;
+        if info.walking() >= MAX_HELPERS
+            && let Some(i) = info.idlest_walker()
+        {
+            let gone = &mut info.contributors[i];
+            gone.walking = false;
+            gone.ended_at_written = written;
+            let gone = gone.peer;
+            info.forget_asked_by(gone);
+        }
+        match info.contributors.iter().position(|c| c.peer == peer) {
+            Some(i) => {
+                let c = &mut info.contributors[i];
+                c.walking = true;
+                c.last_chunk_at = Instant::now();
+            }
+            None => info.remember(Contributor::walker(peer)),
+        }
+        info.shared = true;
     }
 
     /// The peer's request for the chunk did not go out (its own queue refused it): it is not

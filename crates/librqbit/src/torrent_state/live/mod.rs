@@ -1643,8 +1643,52 @@ impl PeerHandler {
 
     // The job of this is to request chunks and also to keep peer alive.
     // The moment this ends, the peer is disconnected.
+    /// Between chunks of `current` (a piece of our own): if a read waits on another piece this
+    /// peer has and could help with under the cap, join it as a helper. Cheap when no read waits.
+    fn switch_to_help(&self, current: ValidPieceIndex) -> crate::Result<Option<ValidPieceIndex>> {
+        let waited: Vec<ValidPieceIndex> = self
+            .state
+            .streams
+            .iter_waited_pieces(&self.state.lengths)
+            .filter(|w| *w != current)
+            .collect();
+        if waited.is_empty() {
+            return Ok(None);
+        }
+        let has: Vec<ValidPieceIndex> = self
+            .state
+            .peers
+            .with_live(self.addr, |l| {
+                waited
+                    .iter()
+                    .copied()
+                    .filter(|w| l.bitfield.get(w.get_usize()).map(|v| *v) == Some(true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if has.is_empty() {
+            return Ok(None);
+        }
+        let has_it = |w: ValidPieceIndex| has.contains(&w);
+        if !self
+            .state
+            .lock_read("could_help")
+            .get_pieces()?
+            .could_help(&waited, self.addr, has_it, current)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .state
+            .lock_write("switch_to_help")
+            .get_pieces_mut()?
+            .switch_to_help(&waited, self.addr, has_it, current))
+    }
+
     async fn task_peer_chunk_requester(&self) -> crate::Result<()> {
         let handle = self.addr;
+        // A waited piece to help next, chosen between chunks of a piece of our own.
+        let mut switch_to: Option<ValidPieceIndex> = None;
         self.wait_for_bitfield().await;
 
         let mut update_interest = {
@@ -1698,7 +1742,11 @@ impl PeerHandler {
 
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
-            let (next, helping) = match self.acquire_next_piece()? {
+            let acquired = match switch_to.take() {
+                Some(w) => Some((w, true)),
+                None => self.acquire_next_piece()?,
+            };
+            let (next, helping) = match acquired {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
@@ -1732,6 +1780,12 @@ impl PeerHandler {
                 let n = chunks.len();
                 for k in 0..n {
                     let chunk = chunks[if helping { n - 1 - k } else { k }];
+                    // A read waits on another piece this peer could help with: switch to it now
+                    // (what was asked of this piece is still coming), and walk this one later.
+                    if !helping && let Some(w) = self.switch_to_help(next)? {
+                        switch_to = Some(w);
+                        break 'piece;
+                    }
                     // Cheap look before waiting for a slot and spending rate limit.
                     match self.state.lock_read("peek_chunk").get_pieces()?.peek_chunk(
                         next,

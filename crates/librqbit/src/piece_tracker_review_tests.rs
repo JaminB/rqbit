@@ -279,3 +279,34 @@ fn r2_endgame_leaves_a_healthy_owners_chunks_alone() {
         Instant::now() - Duration::from_secs(HELPER_IDLE.as_secs() + 1);
     assert_eq!(t.wants_chunk(p0, 0, peer(3), true), WantChunk::Request);
 }
+
+/// S4. A peer walking a piece of its own that nobody waits on switches, between chunks, to help a
+/// waited piece under the cap; its own piece is walked again by it afterwards.
+#[test]
+fn s4_an_owner_switches_to_help_between_chunks() {
+    let (mut t, fi) = tracker(3);
+    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, peer(1), &[]) else {
+        panic!()
+    };
+    let AcquireResult::Reserved(p1) = acquire(&mut t, &fi, peer(2), &[]) else {
+        panic!()
+    };
+    assert_eq!(t.wants_chunk(p1, 0, peer(2), false), WantChunk::Request);
+    // A read now waits on p0.
+    assert!(t.could_help(&[p0], peer(2), |_| true, p1));
+    assert_eq!(t.switch_to_help(&[p0], peer(2), |_| true, p1), Some(p0));
+    assert!(
+        t.get_inflight(p0)
+            .unwrap()
+            .contributors
+            .iter()
+            .any(|c| c.peer == peer(2) && c.walking)
+    );
+    // Its own piece stays its own, to be walked again.
+    assert_eq!(t.get_inflight(p1).unwrap().peer, peer(2));
+    t.walk_ended(p0, peer(2));
+    assert!(matches!(acquire(&mut t, &fi, peer(2), &[]), AcquireResult::Helping(x) if x == p1));
+    // Not for the waited piece itself, not without the piece, not over a full cap.
+    assert!(!t.could_help(&[p1], peer(2), |_| true, p1));
+    assert!(!t.could_help(&[p0], peer(3), |_| false, p1));
+}
