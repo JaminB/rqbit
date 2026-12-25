@@ -592,6 +592,15 @@ impl PieceTracker {
         for (p, info) in self.inflight.iter_mut() {
             if info.peer == peer {
                 if info.contributors.is_empty() {
+                    if info.shared {
+                        // Every peer that fetched it is gone: its written chunks are dropped.
+                        tracing::info!(
+                            piece = p.get(),
+                            written = info.written,
+                            held_ms = info.started.elapsed().as_millis(),
+                            "shared in-flight piece requeued: its last peer died"
+                        );
+                    }
                     requeue.push(*p);
                     continue;
                 }
