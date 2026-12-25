@@ -486,8 +486,11 @@ impl PieceTracker {
                 delivered: old_delivered,
             });
         }
-        // The old owner's requests are cancelled (on_steal): its chunks are re-askable.
+        // The old owner's requests are cancelled (on_steal): its chunks are re-askable. The
+        // stealer walks the piece afresh: what it asked before is asked again (its own queue
+        // refuses a request still outstanding, which then is not recorded).
         info.forget_asked_by(old_peer);
+        info.forget_asked_by(req.peer);
 
         Some(AcquireResult::Stolen {
             piece,
@@ -575,6 +578,17 @@ impl PieceTracker {
         self.chunks.mark_piece_downloaded(piece);
     }
 
+    /// The peer's request for the chunk did not go out (its own queue refused it): it is not
+    /// recorded as asked by it.
+    pub fn unask(&mut self, piece: ValidPieceIndex, chunk_index: u32, peer: PeerHandle) {
+        if let Some(info) = self.inflight.get_mut(&piece)
+            && let Some(a) = info.asked.get_mut(chunk_index as usize)
+            && *a == Some(peer)
+        {
+            *a = None;
+        }
+    }
+
     /// The hash check of a piece ended without a verdict (an error): give the piece back.
     pub fn abort_hashing(&mut self, piece: ValidPieceIndex) {
         if self.hashing.remove(&piece) {
@@ -660,13 +674,17 @@ impl PieceTracker {
         }
     }
 
-    /// The peer choked us: it walks nothing now (its requests may be dropped). Returns how many
-    /// walks it left.
+    /// The peer choked us: the remote dropped our requests (no fast extension, so no Reject
+    /// comes). On every piece it owns or helps with, walking or not, its asked chunks are
+    /// re-askable at once and the piece is walked again; a walker leaves its walk. Returns how
+    /// many pieces it touched.
     pub fn on_choked(&mut self, peer: PeerHandle) -> usize {
         let mut n = 0;
-        for info in self.inflight.values_mut() {
+        for (p, info) in self.inflight.iter_mut() {
+            if !info.is_contributor(peer) {
+                continue;
+            }
             let written = info.written;
-            let mut left = false;
             for c in info
                 .contributors
                 .iter_mut()
@@ -674,13 +692,10 @@ impl PieceTracker {
             {
                 c.walking = false;
                 c.ended_at_written = written;
-                left = true;
             }
-            if left {
-                // A choking peer may drop our requests: its chunks are re-askable at once.
-                info.forget_asked_by(peer);
-                n += 1;
-            }
+            info.forget_asked_by(peer);
+            self.rewalk.insert(*p);
+            n += 1;
         }
         n
     }

@@ -1786,9 +1786,22 @@ impl PeerHandler {
                             live.add_inflight_request(chunk)
                         }) {
                         Some(true) => {}
-                        // Endgame: we asked for this one ourselves in the first pass.
-                        Some(false) if endgame => continue,
+                        // Our own queue refused it (asked before): it did not go out now, so it
+                        // is not recorded as asked by us.
+                        Some(false) if endgame => {
+                            self.state.lock_write("unask").get_pieces_mut()?.unask(
+                                next,
+                                chunk.chunk_index,
+                                handle,
+                            );
+                            continue;
+                        }
                         Some(false) => {
+                            self.state.lock_write("unask").get_pieces_mut()?.unask(
+                                next,
+                                chunk.chunk_index,
+                                handle,
+                            );
                             // This request was already in-flight for this peer for this chunk.
                             // This might happen in theory, but not very likely.
                             //
@@ -1827,7 +1840,13 @@ impl PeerHandler {
 
     fn on_i_am_choked(&self) {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
-        // A choking helper walks nothing now: let another peer take its place.
+        // The remote dropped our requests: forget them, so they are asked again.
+        self.state
+            .peers
+            .with_live_mut(self.addr, "forget_requests_on_choke", |live| {
+                live.forget_inflight_requests_on_choke()
+            });
+        // Its asked chunks are re-askable at once; a choking helper walks nothing now.
         let left = self
             .state
             .lock_write("on_choked")

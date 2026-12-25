@@ -335,6 +335,21 @@ impl LivePeerState {
         }
     }
 
+    /// The peer choked us: it dropped our requests (we do not negotiate the fast extension, so
+    /// it sends no Reject). Forget them without a Cancel; a chunk that still comes for one of them
+    /// is tolerated as a late one.
+    pub fn forget_inflight_requests_on_choke(&mut self) {
+        let n = self.inflight_requests.len();
+        if n == 0 {
+            return;
+        }
+        self.inflight_requests.clear();
+        self.late_cancelled_request_tolerance = self
+            .late_cancelled_request_tolerance
+            .saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+        self.request_slots_changed.notify_waiters();
+    }
+
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
