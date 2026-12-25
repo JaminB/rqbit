@@ -104,7 +104,13 @@ pub struct InflightPiece {
     pub owner_delivered: u32,
     /// [`Contributor::took_over`], for the owner's current walk.
     owner_took_over: u32,
+    /// Since when, and from which `owner_delivered`, the current owner's pace is measured.
+    owner_pace_base: (Instant, u32),
 }
+
+/// An owner that delivers but would reach a chunk it asked only after this long (at its pace so
+/// far) has that chunk duplicated: a slow owner of a waited piece is helped from the tail.
+pub const OWNER_HORIZON: Duration = Duration::from_secs(1);
 
 impl InflightPiece {
     fn new(peer: PeerHandle) -> Self {
@@ -118,7 +124,15 @@ impl InflightPiece {
             owner_last_chunk_at: Instant::now(),
             owner_delivered: 0,
             owner_took_over: 0,
+            owner_pace_base: (Instant::now(), 0),
         }
+    }
+
+    /// Time per chunk of the current owner so far (None before it wrote 2 chunks).
+    fn owner_pace(&self) -> Option<Duration> {
+        let (since, base) = self.owner_pace_base;
+        let n = self.owner_delivered.saturating_sub(base);
+        (n >= 2).then(|| since.elapsed() / n)
     }
 
     fn took_over(&self, peer: PeerHandle) -> u32 {
@@ -150,6 +164,7 @@ impl InflightPiece {
         self.owner_last_chunk_at = Instant::now();
         self.owner_delivered = delivered;
         self.owner_took_over = 0;
+        self.owner_pace_base = (Instant::now(), delivered);
     }
 
     /// The owner or a remembered contributor: may write a received chunk of this piece.
@@ -583,7 +598,8 @@ impl PieceTracker {
         // asker idle past HELPER_IDLE (or no longer the owner or a contributor) is duplicated.
         if endgame
             && let Some(a) = info.asked.get(chunk_index as usize).copied().flatten()
-            && (a == peer || info.delivers(a))
+            && (a == peer
+                || (info.delivers(a) && !self.owner_too_late(piece, info, a, chunk_index)))
         {
             return WantChunk::Skip;
         }
@@ -691,6 +707,34 @@ impl PieceTracker {
     /// A chunk of the piece not written and that `peer` would ask now: not asked, or asked by
     /// another peer that no longer delivers it (the endgame leaves a delivering peer's asks
     /// alone, so a walk can end with asks that go stale later).
+    /// `asker` is the owner and, at its pace so far, reaches `chunk` (its chunks come in order)
+    /// only after [`OWNER_HORIZON`].
+    fn owner_too_late(
+        &self,
+        piece: ValidPieceIndex,
+        info: &InflightPiece,
+        asker: PeerHandle,
+        chunk: u32,
+    ) -> bool {
+        if asker != info.peer {
+            return false;
+        }
+        let Some(pace) = info.owner_pace() else {
+            return false;
+        };
+        let before = info.asked[..(chunk as usize).min(info.asked.len())]
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| {
+                **a == Some(asker)
+                    && !self
+                        .chunks
+                        .is_chunk_downloaded(piece, u32::try_from(*i).unwrap_or(u32::MAX))
+            })
+            .count();
+        pace * u32::try_from(before).unwrap_or(u32::MAX) >= OWNER_HORIZON
+    }
+
     fn has_own_outstanding(
         &self,
         piece: ValidPieceIndex,
@@ -713,7 +757,9 @@ impl PieceTracker {
             !self.chunks.is_chunk_downloaded(piece, i)
                 && match *a {
                     None => true,
-                    Some(a) => a != peer && !info.delivers(a),
+                    Some(a) => {
+                        a != peer && (!info.delivers(a) || self.owner_too_late(piece, info, a, i))
+                    }
                 }
         })
     }

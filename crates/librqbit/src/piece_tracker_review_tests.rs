@@ -455,3 +455,33 @@ fn s3_one_walk_takes_over_only_a_share() {
         .sum();
     assert_eq!(asked3, share.min(4 - share));
 }
+
+/// A slow owner that delivers is still helped: a chunk it would reach only after OWNER_HORIZON at
+/// its pace is duplicated (from the tail), one it reaches sooner is left to it.
+#[test]
+fn s3_a_slow_owner_is_helped_from_the_tail() {
+    let (mut t, fi) = tracker(3);
+    let (o, h) = (peer(1), peer(2));
+    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, o, &[]) else {
+        panic!()
+    };
+    for c in 0..4 {
+        assert_eq!(t.wants_chunk(p0, c, o, false), WantChunk::Request);
+    }
+    assert!(matches!(acquire(&mut t, &fi, h, &[p0]), AcquireResult::Helping(x) if x == p0));
+    // Two chunks in 2 s: a chunk a second. Chunk 3 is two chunks away, chunk 2 one.
+    let _ = write_by(&mut t, p0.get(), 0, o);
+    let _ = write_by(&mut t, p0.get(), 1, o);
+    t.inflight.get_mut(&p0).unwrap().owner_pace_base = (Instant::now() - Duration::from_secs(2), 0);
+    assert!(!t.get_inflight(p0).unwrap().owner_idle());
+    // Endgame, one share (4 chunks: 1) per walk.
+    assert_eq!(t.wants_chunk(p0, 3, h, true), WantChunk::Request);
+    t.walk_ended(p0, h);
+    let _ = write_by(&mut t, p0.get(), 3, h);
+    assert!(matches!(acquire(&mut t, &fi, h, &[p0]), AcquireResult::Helping(x) if x == p0));
+    assert_eq!(
+        t.wants_chunk(p0, 2, h, true),
+        WantChunk::Skip,
+        "the owner reaches it next"
+    );
+}
