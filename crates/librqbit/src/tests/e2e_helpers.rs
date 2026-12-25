@@ -140,11 +140,7 @@ async fn e2e_helper_on_waited_piece() -> anyhow::Result<()> {
         .unwrap();
     timeout(Duration::from_secs(10), async {
         loop {
-            let held = live
-                .lock_read("test")
-                .get_pieces()
-                .ok()
-                .and_then(|p| p.get_inflight(p0).map(|i| i.peer));
+            let held = handle.inflight_holder(p0.get()).map(|(peer, _, _)| peer);
             if held == Some(slow_addr) {
                 break;
             }

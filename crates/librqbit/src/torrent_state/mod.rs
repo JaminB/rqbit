@@ -286,6 +286,17 @@ impl ManagedTorrent {
         }
     }
 
+    /// Who fetches `piece` right now and for how long: the owning peer's address and the time
+    /// since it got the piece, with the number of peers helping it. None when the torrent is not
+    /// live or the piece is not in flight (have, queued, being hashed or not selected).
+    pub fn inflight_holder(&self, piece: u32) -> Option<(SocketAddr, Duration, usize)> {
+        let live = self.live()?;
+        let piece = live.lengths.validate_piece_index(piece)?;
+        let g = live.lock_read("inflight_holder");
+        let info = g.get_pieces().ok()?.get_inflight(piece)?;
+        Some((info.peer, info.started.elapsed(), info.helpers.len()))
+    }
+
     // Get live torrent but wait a bit until it's initialized if it is
     pub(crate) async fn live_wait_initializing(
         &self,

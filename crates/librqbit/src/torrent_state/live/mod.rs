@@ -189,7 +189,7 @@ pub struct TorrentStateLive {
     per_piece_locks: Vec<RwLock<()>>,
 
     stats: AtomicStats,
-    lengths: Lengths,
+    pub(crate) lengths: Lengths,
 
     // Limits how many active (occupying network resources) peers there are at a moment in time.
     peer_semaphore: Arc<Semaphore>,
