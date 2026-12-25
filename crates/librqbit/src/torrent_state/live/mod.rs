@@ -1809,11 +1809,26 @@ impl PeerHandler {
                     }
                 }
             }
+            // A helper's walk ended: it no longer counts against the cap (no-op for the owner).
+            self.state
+                .lock_write("walk_ended")
+                .get_pieces_mut()?
+                .walk_ended(next, handle);
         }
     }
 
     fn on_i_am_choked(&self) {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
+        // A choking helper walks nothing now: let another peer take its place.
+        let left = self
+            .state
+            .lock_write("on_choked")
+            .get_pieces_mut()
+            .map(|p| p.on_choked(self.addr))
+            .unwrap_or(0);
+        if left > 0 {
+            self.state.new_pieces_notify.notify_waiters();
+        }
         self.notify_request_slots_changed();
     }
 
@@ -1906,7 +1921,7 @@ impl PeerHandler {
                 // completer waits for the write lock (below), and a new reader must not queue
                 // behind it while holding the state lock.
                 match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
-                    Some(inflight) if inflight.peer == addr || inflight.helpers.contains(&addr) => {}
+                    Some(inflight) if inflight.is_contributor(addr) => {}
                     Some(inflight) => {
                         debug!(
                             "in-flight piece {} was stolen by {}, ignoring",

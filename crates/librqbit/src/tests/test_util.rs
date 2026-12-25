@@ -55,6 +55,9 @@ pub fn create_default_random_dir_with_torrents(
 pub struct TestPeerMetadata {
     pub server_id: u8,
     pub max_random_sleep_ms: u8,
+    /// Answer this many chunk requests, then drop every later one silently while staying
+    /// connected (keep-alives still go out). 0 = never stall.
+    pub stall_after_chunks: u8,
 }
 
 impl TestPeerMetadata {
@@ -62,6 +65,7 @@ impl TestPeerMetadata {
         Self {
             server_id: 0,
             max_random_sleep_ms: 0,
+            stall_after_chunks: 0,
         }
     }
 
@@ -71,6 +75,7 @@ impl TestPeerMetadata {
         rng().fill(&mut peer_id.0);
         peer_id.0[14] = self.server_id;
         peer_id.0[13] = self.max_random_sleep_ms;
+        peer_id.0[12] = self.stall_after_chunks;
         peer_id
     }
 
@@ -81,6 +86,7 @@ impl TestPeerMetadata {
         Self {
             server_id: peer_id.0[14],
             max_random_sleep_ms: peer_id.0[13],
+            stall_after_chunks: peer_id.0[12],
         }
     }
 
