@@ -97,8 +97,8 @@ pub use session::{
 };
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::{
-    InflightHolder, ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata,
-    TorrentStats, TorrentStatsState,
+    InflightHolder, InflightWalker, ManagedTorrent, ManagedTorrentShared, ManagedTorrentState,
+    TorrentMetadata, TorrentStats, TorrentStatsState,
 };
 pub use type_aliases::FileInfos;
 

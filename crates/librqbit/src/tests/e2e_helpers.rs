@@ -408,7 +408,7 @@ async fn e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
     }
     // Let every slow helper deliver at least once: they are alive, not stalled.
     wait(&handle, "each helper delivered", &|x| {
-        x.walkers.len() == MAX_HELPERS && x.walkers.iter().all(|w| w.2 >= 1)
+        x.walkers.len() == MAX_HELPERS && x.walkers.iter().all(|w| w.delivered >= 1)
     })
     .await?;
     assert!(!reader.is_finished());

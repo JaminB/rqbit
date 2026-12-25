@@ -212,8 +212,20 @@ pub struct ManagedTorrent {
     pub(crate) locked: RwLock<ManagedTorrentLocked>,
 }
 
+/// A helper walking an in-flight piece, in [`InflightHolder`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct InflightWalker {
+    pub peer: SocketAddr,
+    /// Since its last chunk of the piece (or its walk start).
+    pub idle: Duration,
+    /// Chunks of the piece it wrote.
+    pub delivered: u32,
+}
+
 /// [`ManagedTorrent::inflight_holder`]: who fetches an in-flight piece.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct InflightHolder {
     /// The owning peer.
     pub owner: SocketAddr,
@@ -223,8 +235,8 @@ pub struct InflightHolder {
     pub owner_idle: Duration,
     /// Chunks of it the owner wrote.
     pub owner_delivered: u32,
-    /// Helpers walking it now: address, time since its last chunk of it (or walk start), chunks.
-    pub walkers: Vec<(SocketAddr, Duration, u32)>,
+    /// Helpers walking it now.
+    pub walkers: Vec<InflightWalker>,
     /// Remembered non-owner contributors (walking or not).
     pub contributors: usize,
 }
@@ -319,7 +331,11 @@ impl ManagedTorrent {
                 .contributors
                 .iter()
                 .filter(|c| c.walking)
-                .map(|c| (c.peer, c.last_chunk_at.elapsed(), c.delivered))
+                .map(|c| InflightWalker {
+                    peer: c.peer,
+                    idle: c.last_chunk_at.elapsed(),
+                    delivered: c.delivered,
+                })
                 .collect(),
             contributors: info.contributors.len(),
         })
