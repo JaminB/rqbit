@@ -240,3 +240,42 @@ fn s2_a_stealer_re_requests_what_it_asked_before() {
     );
     assert_eq!(t.wants_chunk(p0, 3, y, false), WantChunk::Request);
 }
+
+/// R2 (S3). The endgame pass duplicates only chunks whose asker delivered nothing of this piece for
+/// HELPER_IDLE (or is gone): a healthy owner's outstanding chunks are not fetched again.
+#[test]
+fn r2_endgame_leaves_a_healthy_owners_chunks_alone() {
+    let (mut t, fi) = tracker(3);
+    let p0 = p(&t, 0);
+    assert!(matches!(
+        acquire(&mut t, &fi, peer(1), &[]),
+        AcquireResult::Reserved(_)
+    ));
+    assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
+    assert_eq!(t.wants_chunk(p0, 1, peer(1), false), WantChunk::Request);
+    let mut dup = 0;
+    for h in 2..5u8 {
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(h), &[p0]),
+            AcquireResult::Helping(_)
+        ));
+        for k in (0..4).rev() {
+            let _ = t.wants_chunk(p0, k, peer(h), false);
+        }
+        for k in (0..4).rev() {
+            if t.wants_chunk(p0, k, peer(h), true) == WantChunk::Request {
+                dup += 1;
+            }
+        }
+    }
+    assert!(!t.get_inflight(p0).unwrap().owner_idle());
+    assert_eq!(dup, 0, "nobody's live outstanding chunk is fetched twice");
+    // The owner goes idle: now its chunks are duplicated (once: the asker becomes the helper).
+    backdate_owner(&mut t, p0, HELPER_IDLE.as_secs() + 1);
+    assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Request);
+    assert_eq!(t.wants_chunk(p0, 0, peer(3), true), WantChunk::Skip);
+    // A walker that went idle too has its chunks duplicated.
+    t.inflight.get_mut(&p0).unwrap().contributors[0].last_chunk_at =
+        Instant::now() - Duration::from_secs(HELPER_IDLE.as_secs() + 1);
+    assert_eq!(t.wants_chunk(p0, 0, peer(3), true), WantChunk::Request);
+}

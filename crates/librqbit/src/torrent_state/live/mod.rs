@@ -2072,8 +2072,9 @@ impl PeerHandler {
             };
             let full_piece_download_time = taken.elapsed;
 
-            // The other contributors' requests for this piece are not needed any more.
-            for c in taken.contributors.iter().filter(|c| **c != addr) {
+            // Nobody's requests for this piece are needed any more, the completer's own leftovers
+            // (endgame duplicates) included.
+            for c in taken.contributors.iter() {
                 state.peers.with_live_mut(*c, "cancel_on_complete", |live| {
                     live.cancel_inflight_requests_for_piece(chunk_info.piece_index);
                 });

@@ -161,6 +161,17 @@ impl InflightPiece {
         self.asked[i] = Some(peer);
     }
 
+    /// The peer is the owner or a contributor and wrote a chunk of this piece (or started on it)
+    /// within [`HELPER_IDLE`].
+    fn delivers(&self, peer: PeerHandle) -> bool {
+        if peer == self.peer {
+            return !self.owner_idle();
+        }
+        self.contributors
+            .iter()
+            .any(|c| c.peer == peer && c.last_chunk_at.elapsed() <= HELPER_IDLE)
+    }
+
     /// The peer's requests will not come: its chunks are re-askable at once.
     fn forget_asked_by(&mut self, peer: PeerHandle) {
         for a in self.asked.iter_mut().filter(|a| **a == Some(peer)) {
@@ -545,6 +556,14 @@ impl PieceTracker {
             return WantChunk::Skip;
         }
         if !endgame && info.is_asked(chunk_index) {
+            return WantChunk::Skip;
+        }
+        // Endgame: a chunk asked by a peer that still delivers this piece is left to it. Only an
+        // asker idle past HELPER_IDLE (or no longer the owner or a contributor) is duplicated.
+        if endgame
+            && let Some(a) = info.asked.get(chunk_index as usize).copied().flatten()
+            && (a == peer || info.delivers(a))
+        {
             return WantChunk::Skip;
         }
         WantChunk::Request
@@ -1497,7 +1516,11 @@ mod tests {
             Some(ChunkMarkingResult::NotCompleted)
         ));
         assert_eq!(t.wants_chunk(p0, 3, peer(1), true), WantChunk::Skip);
-        // Endgame: asked by the owner, not written: the helper may ask too.
+        // Endgame: asked by a delivering owner: left to it.
+        assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Skip);
+        // Asked by an owner idle past HELPER_IDLE, not written: the helper may ask too.
+        t.inflight.get_mut(&p0).unwrap().owner_last_chunk_at =
+            Instant::now() - HELPER_IDLE - Duration::from_secs(1);
         assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Request);
         // Not a contributor: stop.
         assert_eq!(t.wants_chunk(p0, 1, peer(7), false), WantChunk::Stop);
