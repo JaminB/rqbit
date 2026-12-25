@@ -14,6 +14,7 @@ use tracing::info;
 
 use crate::{
     AddTorrent, CreateTorrentOptions, Session, create_torrent,
+    piece_tracker::MAX_HELPERS,
     spawn_utils::BlockingSpawner,
     tests::test_util::{TestPeerMetadata, setup_test_logging},
 };
@@ -175,7 +176,7 @@ async fn test_e2e_helper_on_waited_piece() -> anyhow::Result<()> {
     timeout(Duration::from_secs(60), e2e_helper_on_waited_piece()).await?
 }
 
-// The measured failure: the owner stalls mid-piece (stops sending, stays connected) and three
+// The measured failure: the owner stalls mid-piece (stops sending, stays connected) and a cap of
 // helpers walk the piece and then stall too. A peer that comes later must still be let in (only
 // walking helpers count against the cap) and complete the piece.
 async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
@@ -203,7 +204,8 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
     let (_o, owner) = seeder(files.path(), &bytes, 16041, stall(8)).await?;
     let mut helpers = Vec::new();
     let mut keep = Vec::new();
-    for (i, port) in [16042u16, 16043, 16044].into_iter().enumerate() {
+    // A full cap of helpers (ports 16042..).
+    for (i, port) in (16042u16..).take(MAX_HELPERS).enumerate() {
         let (s, a) = seeder(
             files.path(),
             &bytes,
@@ -214,7 +216,7 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
         keep.push(s);
         helpers.push(a);
     }
-    let (_g, good) = seeder(files.path(), &bytes, 16045, TestPeerMetadata::good()).await?;
+    let (_g, good) = seeder(files.path(), &bytes, 16049, TestPeerMetadata::good()).await?;
 
     let client_dir = TempDir::with_prefix("test_e2e_stall_client")?;
     let client = Session::new_with_opts(
@@ -323,7 +325,7 @@ async fn wait(
     .with_context(|| format!("timed out waiting: {what}"))
 }
 
-// A walking slot is held by delivery: the owner stalls mid-piece and three helpers are slow but
+// A walking slot is held by delivery: the owner stalls mid-piece and a cap of helpers are slow but
 // alive (one chunk per 6 s, slower than HELPER_IDLE). A fast peer that comes later must take an
 // idle walker's slot and finish the piece within about HELPER_IDLE plus a retry.
 async fn e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
@@ -350,12 +352,12 @@ async fn e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
     let (_o, owner) = seeder(files.path(), &bytes, 16051, meta(8, 0)).await?;
     let mut keep = Vec::new();
     let mut helpers = Vec::new();
-    for port in [16052u16, 16053, 16054] {
+    for port in (16052u16..).take(MAX_HELPERS) {
         let (s, a) = seeder(files.path(), &bytes, port, meta(0, 60)).await?;
         keep.push(s);
         helpers.push(a);
     }
-    let (_g, fast) = seeder(files.path(), &bytes, 16055, TestPeerMetadata::good()).await?;
+    let (_g, fast) = seeder(files.path(), &bytes, 16059, TestPeerMetadata::good()).await?;
 
     let client_dir = TempDir::with_prefix("test_e2e_slow_client")?;
     let client = Session::new_with_opts(
@@ -406,7 +408,7 @@ async fn e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
     }
     // Let every slow helper deliver at least once: they are alive, not stalled.
     wait(&handle, "each helper delivered", &|x| {
-        x.walkers.len() == 3 && x.walkers.iter().all(|w| w.2 >= 1)
+        x.walkers.len() == MAX_HELPERS && x.walkers.iter().all(|w| w.2 >= 1)
     })
     .await?;
     assert!(!reader.is_finished());

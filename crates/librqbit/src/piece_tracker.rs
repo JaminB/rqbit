@@ -334,7 +334,7 @@ impl PieceTracker {
         }
 
         // 0b. Help with a piece a reader waits on that another peer holds. Only walking helpers
-        // count against the cap, so a stalled owner does not keep 3 live helpers out. A slot is
+        // count against the cap, so a stalled owner does not keep live helpers out. A slot is
         // held by delivery: at the cap, the walker idle longest (past HELPER_IDLE) is displaced;
         // its requests become re-askable, its walk stops at its next chunk, its late chunks are
         // still written. A peer whose walk on it ended (or was displaced) walks it again only
@@ -1623,27 +1623,23 @@ mod tests {
     fn test_cap_counts_only_walkers_and_a_fourth_joins_after_one_finishes() {
         let (mut t, fi) = multi_chunk_tracker(8);
         let p0 = piece0(&mut t, &fi);
-        for i in 2..5 {
-            assert!(
-                matches!(acquire(&mut t, &fi, peer(i), &[p0], None), AcquireResult::Helping(p) if p == p0)
-            );
-        }
-        // Cap reached: a fourth gets a piece of its own.
+        fill_cap(&mut t, &fi, p0);
+        // Cap reached: one more gets a piece of its own.
         assert!(!matches!(
-            acquire(&mut t, &fi, peer(5), &[p0], None),
+            acquire(&mut t, &fi, peer(30), &[p0], None),
             AcquireResult::Helping(_)
         ));
-        // One walk ends: the cap frees, the fourth (a new peer) joins.
+        // One walk ends: the cap frees, a new peer joins.
         t.walk_ended(p0, peer(3));
-        assert_eq!(t.get_inflight(p0).unwrap().walking(), 2);
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS - 1);
         assert!(
-            matches!(acquire(&mut t, &fi, peer(6), &[p0], None), AcquireResult::Helping(p) if p == p0)
+            matches!(acquire(&mut t, &fi, peer(31), &[p0], None), AcquireResult::Helping(p) if p == p0)
         );
-        assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
-        assert_eq!(names(&t, p0).len(), 4);
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS);
+        assert_eq!(names(&t, p0).len(), MAX_HELPERS + 1);
         // A choking walker leaves the walk too.
         assert_eq!(t.on_choked(peer(2)), 1);
-        assert_eq!(t.get_inflight(p0).unwrap().walking(), 2);
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS - 1);
         assert_eq!(t.wants_chunk(p0, 0, peer(2), false), WantChunk::Stop);
     }
 
@@ -1707,33 +1703,33 @@ mod tests {
     fn test_rewalk_keeps_the_cap() {
         let (mut t, fi) = multi_chunk_tracker(8);
         let p0 = piece0(&mut t, &fi);
-        // peer(2) and peer(6) help and end their walks, then three more fill the cap.
-        for i in [2, 6] {
+        // peer(2) and peer(40) help and end their walks, then others fill the cap.
+        for i in [2, 40] {
             assert!(matches!(
                 acquire(&mut t, &fi, peer(i), &[p0], None),
                 AcquireResult::Helping(_)
             ));
             t.walk_ended(p0, peer(i));
         }
-        for i in 3..6 {
+        for i in 3..3 + CAP {
             assert!(matches!(
                 acquire(&mut t, &fi, peer(i), &[p0], None),
                 AcquireResult::Helping(_)
             ));
         }
-        assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS);
         // A finished contributor dies: the piece is to be walked again, but the cap is full.
-        t.release_pieces_owned_by(peer(6));
+        t.release_pieces_owned_by(peer(40));
         assert!(
             !matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
         );
-        assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS);
         // A walker ends: now the finished contributor may walk again.
-        t.walk_ended(p0, peer(5));
+        t.walk_ended(p0, peer(3));
         assert!(
             matches!(acquire(&mut t, &fi, peer(2), &[p0], None), AcquireResult::Helping(p) if p == p0)
         );
-        assert_eq!(t.get_inflight(p0).unwrap().walking(), 3);
+        assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS);
     }
 
     // === A walking slot is held by delivery ===
@@ -1764,8 +1760,12 @@ mod tests {
         matches!(r, AcquireResult::Helping(p) if *p == p0)
     }
 
+    #[allow(clippy::cast_possible_truncation)]
+    const CAP: u8 = MAX_HELPERS as u8;
+
+    /// Walkers peer(2) .. peer(2 + CAP - 1).
     fn fill_cap(t: &mut PieceTracker, fi: &FileInfos, p0: ValidPieceIndex) {
-        for i in 2..5 {
+        for i in 2..2 + CAP {
             assert!(helping(&acquire(t, fi, peer(i), &[p0], None), p0));
         }
     }
@@ -1775,7 +1775,7 @@ mod tests {
         let (mut t, fi) = multi_chunk_tracker(8);
         let p0 = piece0(&mut t, &fi);
         fill_cap(&mut t, &fi, p0);
-        // All three walkers started just now: nobody is displaced.
+        // All walkers started just now: nobody is displaced.
         assert!(!helping(&acquire(&mut t, &fi, peer(9), &[p0], None), p0));
         // Just under HELPER_IDLE: still not.
         backdate(&mut t, p0, peer(3), HELPER_IDLE.as_secs() - 1);
@@ -1793,22 +1793,22 @@ mod tests {
         let (mut t, fi) = multi_chunk_tracker(8);
         let p0 = piece0(&mut t, &fi);
         fill_cap(&mut t, &fi, p0);
-        for i in 2..5 {
+        for i in 2..2 + CAP {
             backdate(&mut t, p0, peer(i), 10);
         }
         // peer(2) started first but delivers a chunk now.
         write_chunk_by(&mut t, 0, 3, peer(2));
         assert_eq!(t.get_inflight(p0).unwrap().contributors[0].delivered, 1);
-        for newcomer in [9, 10] {
+        for newcomer in 0..CAP - 1 {
             assert!(helping(
-                &acquire(&mut t, &fi, peer(newcomer), &[p0], None),
+                &acquire(&mut t, &fi, peer(20 + newcomer), &[p0], None),
                 p0
             ));
         }
-        // The two idle ones went; the one that delivered stays; nobody else is idle now.
+        // The idle ones went; the one that delivered stays; nobody else is idle now.
         assert!(is_walking(&t, p0, peer(2)));
-        assert!(!is_walking(&t, p0, peer(3)) && !is_walking(&t, p0, peer(4)));
-        assert!(!helping(&acquire(&mut t, &fi, peer(11), &[p0], None), p0));
+        assert!((3..2 + CAP).all(|i| !is_walking(&t, p0, peer(i))));
+        assert!(!helping(&acquire(&mut t, &fi, peer(40), &[p0], None), p0));
     }
 
     #[test]
@@ -1850,7 +1850,7 @@ mod tests {
         // The owner asked for chunks 0 and 1, then stalled.
         assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
         assert_eq!(t.wants_chunk(p0, 1, peer(1), false), WantChunk::Request);
-        // Three helpers walk beside it: the owner does not take a walking slot.
+        // A full cap of helpers walks beside it: the owner does not take a walking slot.
         fill_cap(&mut t, &fi, p0);
         assert_eq!(t.get_inflight(p0).unwrap().walking(), MAX_HELPERS);
         // While the owner delivers, its asked chunks are its own.
