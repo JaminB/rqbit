@@ -1829,8 +1829,9 @@ impl PeerHandler {
                 }
             };
 
-            // Which way: see walk_index. Each chunk is asked for only if nobody asked yet (request_chunk). A piece that had
-            // helpers gets a second pass (endgame) for chunks asked by others and still missing.
+            // Which way: see walk_index. Each chunk is asked for only if nobody asked yet
+            // (request_chunk). A piece that had helpers gets a second pass (endgame) for chunks
+            // asked by others and still missing.
             let chunks: Vec<ChunkInfo> = self.state.lengths.iter_chunk_infos(next).collect();
             let helper = if helping {
                 let g = self.state.lock_read("helper_number");

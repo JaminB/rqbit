@@ -219,9 +219,9 @@ pub struct ManagedTorrent {
 #[non_exhaustive]
 pub struct InflightWalker {
     pub peer: SocketAddr,
-    /// Since its last chunk of the piece (or its walk start).
+    /// Since its last chunk of the piece (or the start of a walk with none to deliver).
     pub idle: Duration,
-    /// Chunks of the piece it wrote.
+    /// Chunks of the piece it delivered, those another peer was faster with included.
     pub delivered: u32,
 }
 
@@ -236,9 +236,9 @@ pub struct InflightHolder {
     pub held: Duration,
     /// Since the piece was reserved, whoever owned it since: how long it has been in flight.
     pub in_flight: Duration,
-    /// Since the owner last wrote a chunk of it (since it got it if none).
+    /// Since the owner last delivered a chunk of it (since it got it if none).
     pub owner_idle: Duration,
-    /// Chunks of it the owner wrote.
+    /// Chunks of it the owner delivered, those another peer was faster with included.
     pub owner_delivered: u32,
     /// Non-owner peers asked for chunks it still misses: how many are helping.
     pub helping: usize,
