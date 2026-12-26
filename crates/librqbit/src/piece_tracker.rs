@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: helpers on a piece a reader waits on, request tracking, hashing state.
+
 //! Coordinates piece download state by wrapping ChunkTracker with inflight piece tracking.
 //!
 //! This module provides the [`PieceTracker`] type which encapsulates the relationship between

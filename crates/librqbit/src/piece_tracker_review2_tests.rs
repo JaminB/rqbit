@@ -1,3 +1,5 @@
+// Added by JaminB, 2026: tests of the helpers on a waited piece.
+//
 // Second review: a model of the requester/writer/completer loops over the real tracker, driven by
 // seeded random schedules, and the findings as tests of the fixed behaviour.
 use super::*;

@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: helpers walk, switch to and complete a waited piece.
+//
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
 // to them, tracking peer state etc.
 //

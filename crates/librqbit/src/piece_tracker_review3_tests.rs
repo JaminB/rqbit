@@ -1,3 +1,5 @@
+// Added by JaminB, 2026: tests of the helpers on a waited piece.
+//
 // Third review: a timed simulation, the model with time, and single findings.
 use super::*;
 use std::collections::VecDeque;

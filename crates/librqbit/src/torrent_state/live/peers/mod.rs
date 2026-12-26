@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: Cancel to every contributor of a completed piece.
+
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use dashmap::DashMap;

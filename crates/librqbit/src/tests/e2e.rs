@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: adapted to the test peer metadata.
+
 use std::{net::Ipv4Addr, time::Duration};
 
 use anyhow::{Context, bail};

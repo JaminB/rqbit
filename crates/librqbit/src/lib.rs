@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: exports InflightHolder and InflightWalker.
+
 //!
 //! This crate provides everything necessary to download [torrents](https://en.wikipedia.org/wiki/BitTorrent).
 //!

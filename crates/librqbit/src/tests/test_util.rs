@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: test peers that stall, are slow and honour Cancel.
+
 use std::{
     io::Write,
     path::Path,

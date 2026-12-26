@@ -1,3 +1,5 @@
+// Added by JaminB, 2026: tests of the helpers on a waited piece.
+//
 // Review findings on the helpers patch, each turned into a test of the fixed behaviour.
 use super::*;
 use crate::{bitv::BitV as BitVTrait, type_aliases::BF};

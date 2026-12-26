@@ -1,3 +1,5 @@
+// Added by JaminB, 2026: tests of the helpers on a waited piece.
+//
 // A reader waits on a piece a slow peer holds; a good peer that joins later helps with it
 // instead of waiting for a steal threshold. Both seeders listen on 127.0.0.1.
 

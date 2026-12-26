@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: is_chunk_downloaded().
+
 use std::collections::HashSet;
 
 use anyhow::Context;
