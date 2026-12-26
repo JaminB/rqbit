@@ -184,7 +184,7 @@ impl S4 {
                                 if let Some(d) = credit {
                                     let j =
                                         (0..n).find(|&j| h(j) == taken.contributors[0]).unwrap();
-                                    ps[j].tot += d.as_millis() as u64;
+                                    ps[j].tot += u64::try_from(d.as_millis()).unwrap();
                                     ps[j].cnt += 1;
                                 }
                                 t.mark_piece_hash_ok(p);
@@ -218,7 +218,7 @@ impl S4 {
                     }
                 }
                 let live = ps[i].sent < ps[i].c.stall_after
-                    && (ps[i].c.burst == 0 || (now / ps[i].c.burst) % 2 == 0);
+                    && (ps[i].c.burst == 0 || (now / ps[i].c.burst).is_multiple_of(2));
                 if live
                     && ps[i].sending.is_none()
                     && ps[i].remote.front().is_some_and(|(_, r)| *r <= now)
@@ -761,6 +761,21 @@ fn rv4_a_slot_holder_needs_no_other_slot() {
         !t.may_help(p0, peer(9), true, None),
         "no slot for a new one"
     );
+}
+
+/// A helper that has nothing to deliver and walks again starts afresh: its pause is no silence.
+#[test]
+fn rv4_a_returning_helper_is_not_idle() {
+    let (mut t, fi, p0) = full(8);
+    let info = t.inflight.get_mut(&p0).unwrap();
+    for w in 2..8 {
+        info.drop_requests_of(peer(w)); // choked
+    }
+    advance(&mut t, Duration::from_secs(10));
+    for w in 2..8 {
+        assert!(walk(&mut t, &fi, p0, w));
+    }
+    assert!(!t.may_help(p0, peer(9), true, Some(Duration::from_secs(1))));
 }
 
 /// A displaced helper holds no slot to take again, comes back only after progress, and then
