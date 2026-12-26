@@ -106,6 +106,7 @@ struct Model {
     completed_twice: u32,
     selected: bool,
     violations: Vec<String>,
+    last: String,
 }
 
 impl Model {
@@ -119,6 +120,7 @@ impl Model {
             completed_twice: 0,
             selected: true,
             violations: vec![],
+            last: String::new(),
         }
     }
 
@@ -199,6 +201,13 @@ impl Model {
         }
         let who = Self::h(i);
         let avg = steal.then_some(Duration::from_nanos(1));
+        let new_to: Vec<_> = (waited.iter().copied())
+            .filter(|w| {
+                self.t
+                    .get_inflight(*w)
+                    .is_some_and(|i| !i.is_contributor(who))
+            })
+            .collect();
         let (piece, helping) = match acq(&mut self.t, &self.fi, who, waited, avg) {
             AcquireResult::Reserved(p) => (p, false),
             AcquireResult::Stolen { piece, from_peer } => {
@@ -209,7 +218,14 @@ impl Model {
                 }
                 (piece, false)
             }
-            AcquireResult::Helping(p) => (p, true),
+            AcquireResult::Helping(p) => {
+                if new_to.contains(&p) {
+                    for left in self.t.leave_unwaited(who, waited) {
+                        self.peers[i].queue.retain(|(pp, _)| *pp != left.get());
+                    }
+                }
+                (p, true)
+            }
             AcquireResult::NoneAvailable => return,
         };
         let n = self.cpp(piece);
@@ -227,7 +243,10 @@ impl Model {
                         break 'piece;
                     }
                 }
-                match self.request(i, piece, c, endgame) {
+                match self
+                    .t
+                    .request_chunk(piece, c, who, endgame, waited.contains(&piece))
+                {
                     WantChunk::Request => {}
                     WantChunk::Skip => continue,
                     WantChunk::Stop => break 'piece,
@@ -237,15 +256,6 @@ impl Model {
             }
         }
         self.t.walk_ended(piece, who);
-    }
-
-    /// wants_chunk, and Cancel to the stale asker it takes the chunk over from.
-    fn request(&mut self, i: usize, p: ValidPieceIndex, c: u32, endgame: bool) -> WantChunk {
-        let (r, from) = self.t.request_chunk(p, c, Self::h(i), endgame);
-        if let Some(j) = from.and_then(|f| (0..self.peers.len()).find(|&j| Self::h(j) == f)) {
-            self.peers[j].queue.remove(&(p.get(), c));
-        }
-        r
     }
 
     fn choke(&mut self, i: usize) {
@@ -372,6 +382,7 @@ impl Model {
                     self.walk(i, &w, false)
                 }
             }
+            self.last = format!("{label} by {i}");
             self.check(label);
         }
     }
@@ -494,10 +505,12 @@ fn age_everything(t: &mut PieceTracker, piece: ValidPieceIndex, secs: u64) {
     i.started = old;
     i.owner_last_chunk_at = old;
     i.owner_pace_base.0 = old;
+    i.owner_since = old;
     for c in &mut i.contributors {
         c.last_chunk_at = old;
         c.delivered_at = old;
         c.pace_base.0 = old;
+        c.joined = old;
     }
 }
 
@@ -641,31 +654,6 @@ fn sf2_switching_leaves_the_own_unwaited_pieces() {
     assert_eq!(again, want, "each unwritten chunk once");
 }
 
-/// A take-over names the peer to send Cancel to only if that peer went silent on the piece; an
-/// endgame duplicate of a live ask leaves both requests out.
-#[test]
-fn sf2_only_a_silent_asker_is_cancelled_on_takeover() {
-    let (mut t, fi) = tracker_n(1, 4);
-    let (o, h, g) = (peer(1), peer(2), peer(3));
-    let AcquireResult::Reserved(p0) = acq(&mut t, &fi, o, &[], None) else {
-        panic!()
-    };
-    assert_eq!(t.request_chunk(p0, 0, o, false), (WantChunk::Request, None));
-    for w in [h, g] {
-        assert!(matches!(
-            acq(&mut t, &fi, w, &[p0], None),
-            AcquireResult::Helping(_)
-        ));
-    }
-    assert_eq!(t.request_chunk(p0, 0, h, true), (WantChunk::Request, None));
-    age_everything(&mut t, p0, 4);
-    assert_eq!(
-        t.request_chunk(p0, 0, g, true),
-        (WantChunk::Request, Some(h))
-    );
-    assert_eq!(t.request_chunk(p0, 0, g, true), (WantChunk::Skip, None));
-}
-
 /// A slow helper that still delivers does not keep the chunks it reaches late to itself: a walker
 /// that finished is let back in for them, as it is for a slow owner's.
 #[test]
@@ -701,8 +689,8 @@ fn sf3_a_slow_helper_lets_a_finished_walker_back_in() {
     assert!(t.may_help(p0, g, true));
     // It serves them backward, as it asked them: 13 is next, 1 is last.
     let info = t.get_inflight(p0).unwrap();
-    assert!(!t.too_late(p0, info, h, 13));
-    assert!(t.too_late(p0, info, h, 1));
+    assert!(!t.too_late(info, h, 13));
+    assert!(t.too_late(info, h, 1));
     // Down to the one it sends next: left to it.
     for c in 1..13 {
         let _ = write_by(&mut t, 0, c, o);
@@ -794,3 +782,6 @@ fn waited_piece_liveness_over_stalled_roles() {
         }
     }
 }
+
+#[path = "piece_tracker_review3_tests.rs"]
+mod review3;

@@ -188,10 +188,10 @@ fn r3_a_choke_makes_all_its_asks_re_askable() {
     assert_eq!(t.wants_chunk(p0, 0, o, false), WantChunk::Request);
 }
 
-/// S2, the steal case. A helper that steals the piece asks again the chunks it asked as a helper
-/// (its own queue decides whether they are still outstanding).
+/// S2, the steal case. What a helper that steals the piece asked as a helper is still out: neither
+/// it nor a helper asks that again in the first pass; the rest it asks.
 #[test]
-fn s2_a_stealer_re_requests_what_it_asked_before() {
+fn s2_a_stealer_keeps_what_it_asked_before() {
     let (mut t, fi) = tracker(3);
     let p0 = p(&t, 0);
     let (o, y) = (peer(1), peer(2));
@@ -211,7 +211,9 @@ fn s2_a_stealer_re_requests_what_it_asked_before() {
         matches!(r, AcquireResult::Stolen { piece, .. } if piece == p0),
         "{r:?}"
     );
-    assert_eq!(t.wants_chunk(p0, 3, y, false), WantChunk::Request);
+    assert_eq!(t.wants_chunk(p0, 3, y, false), WantChunk::Skip);
+    assert!(t.get_inflight(p0).unwrap().is_asked(3));
+    assert_eq!(t.wants_chunk(p0, 2, y, false), WantChunk::Request);
 }
 
 /// S4. A peer walking a piece of its own that nobody waits on switches, between chunks, to help a
@@ -262,9 +264,10 @@ fn n_pause_during_hashing_requeues_the_piece() {
     assert!(chunks.iter_queued_pieces(&fp, &fi).any(|x| x == p0));
 }
 
-/// Nit: a contributor forgotten (the list is full) has its asked chunks forgotten too.
+/// A contributor with a request out is not forgotten though the list is full: its chunk would be
+/// dropped, and it would get no Cancel.
 #[test]
-fn n_a_forgotten_contributor_forgets_its_asks() {
+fn n_a_contributor_with_a_request_out_is_not_forgotten() {
     let (mut t, fi) = tracker(2);
     let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, peer(1), &[]) else {
         panic!()
@@ -282,8 +285,10 @@ fn n_a_forgotten_contributor_forgets_its_asks() {
         info.contributors.last_mut().unwrap().walking = false;
     }
     let info = t.get_inflight(p0).unwrap();
-    assert!(!info.is_contributor(peer(2)));
-    assert!(!info.is_asked(3));
+    assert!(info.is_contributor(peer(2)));
+    assert!(info.is_asked(3));
+    assert!(!info.is_contributor(peer(100)));
+    assert_eq!(info.contributors.len(), MAX_CONTRIBUTORS);
 }
 
 /// Nit (and R5): on the owner's death the contributor that delivered within HELPER_IDLE is

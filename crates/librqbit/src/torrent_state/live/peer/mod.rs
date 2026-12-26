@@ -350,21 +350,6 @@ impl LivePeerState {
         self.request_slots_changed.notify_waiters();
     }
 
-    /// Forget one request, if it is outstanding, and send Cancel for it.
-    pub fn cancel_inflight_request(&mut self, chunk: &ChunkInfo) {
-        if self.inflight_requests.remove(chunk) {
-            let _ = self
-                .tx
-                .send(WriterRequest::Message(Message::Cancel(Request {
-                    index: chunk.piece_index.get(),
-                    begin: chunk.offset,
-                    length: chunk.size,
-                })));
-            self.late_cancelled_request_tolerance += 1;
-            self.request_slots_changed.notify_waiters();
-        }
-    }
-
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
@@ -401,4 +386,49 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use librqbit_core::lengths::Lengths;
+
+    /// Cancelling a piece's requests frees their slots (and says so), keeps the other pieces'
+    /// requests, and tolerates as many late chunks as were cancelled.
+    #[tokio::test]
+    async fn cancelling_a_piece_frees_slots_and_tolerates_its_late_chunks() {
+        let lengths = Lengths::new(4 * 16384, 2 * 16384).unwrap();
+        let chunks: Vec<ChunkInfo> = [0, 1]
+            .into_iter()
+            .flat_map(|p| lengths.iter_chunk_infos(lengths.validate_piece_index(p).unwrap()))
+            .collect();
+        let (tx, mut rx) = unbounded_channel();
+        let mut live = LivePeerState::new(Id20::default(), tx, false, ConnectionKind::Tcp);
+        for c in &chunks {
+            assert!(live.add_inflight_request(*c));
+        }
+        let changed = live.request_slots_changed();
+        let notified = changed.notified();
+        live.cancel_inflight_requests_for_piece(chunks[0].piece_index);
+        assert_eq!(live.requested_inflight_count(), 2);
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+            .await
+            .expect("the free slots were not announced");
+        for _ in 0..2 {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(WriterRequest::Message(Message::Cancel(r))) if r.index == 0
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+        for (c, late) in [(0, true), (1, true), (0, false)] {
+            let r = live.remove_inflight_request(&chunks[c]);
+            assert_eq!(late, matches!(r, RemoveInflightRequestResult::LateCanceled));
+            assert_eq!(!late, matches!(r, RemoveInflightRequestResult::Unexpected));
+        }
+        assert!(matches!(
+            live.remove_inflight_request(&chunks[2]),
+            RemoveInflightRequestResult::Expected
+        ));
+    }
 }

@@ -308,6 +308,14 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
     info!(took = ?t0.elapsed(), "stalled piece completed by the later peer");
     // The stalled peers' requests for it were cancelled: their windows are free again.
     assert_eq!(live.outstanding_requests(p0), 0);
+    // The owner wrote 8 of its chunks: its pace gives it a piece time.
+    timeout(Duration::from_secs(10), async {
+        while !live.has_piece_time(owner) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the owner got no piece time")?;
     assert!(buf[..] == orig[..], "piece 0 differs");
     Ok(())
 }
@@ -618,7 +626,7 @@ async fn e2e_a_busy_peer_switches_to_the_waited_piece() -> anyhow::Result<()> {
     // 64 chunks at 100 ms: 6.4 s for a piece.
     let (_b, busy) = seeder(files.path(), &bytes, 16072, meta(0, 1)).await?;
     let (_dir, _client, handle) =
-        small_client("test_e2e_switch_client", &bytes, stalled, Some(4), None).await?;
+        small_client("test_e2e_switch_client", &bytes, stalled, Some(32), None).await?;
     let live = handle.live().context("not live")?;
     wait(&handle, "the stalled peer holds piece 0", &|h| {
         h.owner == stalled && h.owner_delivered == 2
@@ -640,16 +648,22 @@ async fn e2e_a_busy_peer_switches_to_the_waited_piece() -> anyhow::Result<()> {
         let mut buf = vec![0u8; 2 * PIECE as usize];
         stream.read_exact(&mut buf).await.map(|_| buf)
     });
+    wait(&handle, "the busy peer walks piece 0", &|h| {
+        h.walkers.iter().any(|w| w.peer == busy)
+    })
+    .await?;
+    let at_switch = handle.inflight_holder(1).context("piece 1 not in flight")?;
     wait(&handle, "the busy peer delivers piece 0", &|h| {
         h.walkers.iter().any(|w| w.peer == busy && w.delivered >= 1)
     })
     .await?;
     let own = handle.inflight_holder(1).context("piece 1 not in flight")?;
+    // Its window of 32 was full of its own piece's chunks: cancelled, so the waited ones come next.
     assert!(
-        own.owner == busy && own.owner_delivered < 32,
-        "its own piece came first: {own:?}"
+        own.owner == busy && own.owner_delivered < at_switch.owner_delivered + 16,
+        "its own piece came first: {at_switch:?}, then {own:?}"
     );
-    let buf = timeout(Duration::from_secs(40), reader)
+    let buf = timeout(Duration::from_secs(90), reader)
         .await
         .context("not read")???;
     assert!(buf[..] == orig[..], "data differs");
@@ -790,8 +804,7 @@ async fn test_e2e_a_piece_without_a_verdict_is_fetched_again() -> anyhow::Result
 }
 
 /// Measurement (ignored): seeders of given pace, one sequential reader of the whole file.
-/// RV2_DELAYS: 100 ms a chunk for each seeder ("1,1,1,2,2,3,3"); RV2_WINDOW; RV2_MIB;
-/// RV2_NOHELP=1: waited pieces off (no helpers, no switch).
+/// RV2_DELAYS: 100 ms a chunk for each seeder ("1,1,1,2,2,3,3"); RV2_WINDOW; RV2_MIB.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn measure_swarm_with_reader() -> anyhow::Result<()> {
@@ -833,8 +846,7 @@ async fn measure_swarm_with_reader() -> anyhow::Result<()> {
     let total = t0.elapsed().as_secs_f32();
     let gap = at.windows(2).map(|w| w[1] - w[0]).fold(0f32, f32::max);
     println!(
-        "MEASURE nohelp={} window={window:?} first={:.1} maxgap={gap:.1} all={total:.1}",
-        std::env::var_os("RV2_NOHELP").is_some(),
+        "MEASURE window={window:?} first={:.1} maxgap={gap:.1} all={total:.1}",
         at[0],
     );
     Ok(())

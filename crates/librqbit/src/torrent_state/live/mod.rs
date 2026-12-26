@@ -233,6 +233,16 @@ impl TorrentStateLive {
             .sum()
     }
 
+    /// The peer was credited with a completed piece's time.
+    #[cfg(test)]
+    pub(crate) fn has_piece_time(&self, peer: PeerHandle) -> bool {
+        self.peers
+            .with_peer(peer, |p| {
+                p.stats.counters.average_piece_download_time().is_some()
+            })
+            .unwrap_or(false)
+    }
+
     fn max_request_window(&self) -> usize {
         self.shared
             .options
@@ -1471,6 +1481,9 @@ impl PeerHandler {
             .iter_waited_pieces(&self.state.lengths)
             .collect();
 
+        // Pieces to cancel our requests of, after releasing the peer lock.
+        let mut left: Vec<ValidPieceIndex> = Vec::new();
+
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
 
@@ -1488,6 +1501,15 @@ impl PeerHandler {
                     ..
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+                let new_to: Vec<ValidPieceIndex> = waited
+                    .iter()
+                    .copied()
+                    .filter(|w| {
+                        pieces
+                            .get_inflight(*w)
+                            .is_some_and(|i| !i.is_contributor(self.addr))
+                    })
+                    .collect();
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
@@ -1516,6 +1538,12 @@ impl PeerHandler {
                     }
                     AcquireResult::Helping(piece) => {
                         debug!("helping with piece {}", piece);
+                        // As on a switch: what it was asked of its own pieces would come first.
+                        // Only when it first joins, so its own pieces are not cancelled each
+                        // time it is let in again.
+                        if new_to.contains(&piece) {
+                            left = pieces.leave_unwaited(self.addr, &waited);
+                        }
                         Ok(Some((piece, true)))
                     }
                     AcquireResult::NoneAvailable => Ok(None),
@@ -1528,6 +1556,8 @@ impl PeerHandler {
         if let Some((from_peer, piece)) = steal_info {
             self.state.peers.on_steal(from_peer, self.addr, piece);
         }
+
+        self.cancel_left(&left);
 
         result
     }
@@ -1715,14 +1745,19 @@ impl PeerHandler {
             }
         };
         // Outside the state lock (peers first, then state).
+        self.cancel_left(&left);
+        Ok(Some(to))
+    }
+
+    /// Cancel our requests of the pieces left for a waited one.
+    fn cancel_left(&self, left: &[ValidPieceIndex]) {
         self.state
             .peers
             .with_live_mut(self.addr, "cancel_on_switch", |live| {
                 for p in left {
-                    live.cancel_inflight_requests_for_piece(p);
+                    live.cancel_inflight_requests_for_piece(*p);
                 }
             });
-        Ok(Some(to))
     }
 
     // The job of this is to request chunks and also to keep peer alive.
@@ -1828,12 +1863,23 @@ impl PeerHandler {
                         switch_to = Some(w);
                         break 'piece;
                     }
+                    // A reader may leave (seek) while we walk: looked up for each chunk.
+                    let is_waited = || {
+                        endgame
+                            && self
+                                .state
+                                .streams
+                                .iter_waited_pieces(&self.state.lengths)
+                                .any(|w| w == next)
+                    };
+                    let waited = is_waited();
                     // Cheap look before waiting for a slot and spending rate limit.
                     match self.state.lock_read("peek_chunk").get_pieces()?.peek_chunk(
                         next,
                         chunk.chunk_index,
                         handle,
                         endgame,
+                        waited,
                     ) {
                         WantChunk::Request => {}
                         WantChunk::Skip => continue,
@@ -1870,19 +1916,12 @@ impl PeerHandler {
                     // with the reader: a Choke handled in between would forget the ask, then the
                     // request would enter our queue though the remote drops it, and nobody would
                     // ever ask the chunk again.
-                    let (want, taken_from) = self
+                    let waited = is_waited();
+                    let want = self
                         .state
                         .lock_write("request_chunk")
                         .get_pieces_mut()?
-                        .request_chunk(next, chunk.chunk_index, handle, endgame);
-                    // The peer it was asked of went silent on this piece: not needed from it.
-                    if let Some(from) = taken_from {
-                        self.state
-                            .peers
-                            .with_live_mut(from, "cancel_on_takeover", |live| {
-                                live.cancel_inflight_request(&chunk)
-                            });
-                    }
+                        .request_chunk(next, chunk.chunk_index, handle, endgame, waited);
                     match want {
                         WantChunk::Request => {}
                         WantChunk::Skip => continue,
