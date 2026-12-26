@@ -50,8 +50,6 @@ pub struct Contributor {
     pub last_chunk_at: Instant,
     /// Chunks of this piece it wrote first.
     pub delivered: u32,
-    /// Chunks asked by another peer that it asked in its current walk (see [`takeover_share`]).
-    took_over: u32,
     /// When it last wrote a chunk of this piece first, else when it first joined: whether it
     /// delivers ([`InflightPiece::delivers`]). Unlike `last_chunk_at` not reset by a new walk,
     /// so a stalled peer that walks again does not look delivering.
@@ -66,18 +64,9 @@ impl Contributor {
             ended_at_written: 0,
             last_chunk_at: Instant::now(),
             delivered: 0,
-            took_over: 0,
             delivered_at: Instant::now(),
         }
     }
-}
-
-/// How many chunks asked by another (stalled or idle) peer one walk may ask again: a share, so
-/// several walkers split such chunks and a stalled walker does not take them all over at once
-/// (each stalled asker would cost [`HELPER_IDLE`] in turn).
-fn takeover_share(chunks: u32) -> u32 {
-    let walkers = u32::try_from(MAX_HELPERS).unwrap_or(u32::MAX - 1) + 1;
-    chunks.div_ceil(walkers).max(1)
 }
 
 /// Tracks a piece currently being downloaded.
@@ -102,8 +91,6 @@ pub struct InflightPiece {
     pub owner_last_chunk_at: Instant,
     /// Chunks of this piece the owner wrote first.
     pub owner_delivered: u32,
-    /// [`Contributor::took_over`], for the owner's current walk.
-    owner_took_over: u32,
     /// Since when, and from which `owner_delivered`, the current owner's pace is measured.
     owner_pace_base: (Instant, u32),
 }
@@ -123,7 +110,6 @@ impl InflightPiece {
             written: 0,
             owner_last_chunk_at: Instant::now(),
             owner_delivered: 0,
-            owner_took_over: 0,
             owner_pace_base: (Instant::now(), 0),
         }
     }
@@ -133,24 +119,6 @@ impl InflightPiece {
         let (since, base) = self.owner_pace_base;
         let n = self.owner_delivered.saturating_sub(base);
         (n >= 2).then(|| since.elapsed() / n)
-    }
-
-    fn took_over(&self, peer: PeerHandle) -> u32 {
-        if peer == self.peer {
-            return self.owner_took_over;
-        }
-        self.contributors
-            .iter()
-            .find(|c| c.peer == peer)
-            .map_or(0, |c| c.took_over)
-    }
-
-    fn note_took_over(&mut self, peer: PeerHandle) {
-        if peer == self.peer {
-            self.owner_took_over += 1;
-        } else if let Some(c) = self.contributors.iter_mut().find(|c| c.peer == peer) {
-            c.took_over += 1;
-        }
     }
 
     /// The owner wrote nothing of this piece for [`HELPER_IDLE`].
@@ -163,7 +131,6 @@ impl InflightPiece {
         self.peer = peer;
         self.owner_last_chunk_at = Instant::now();
         self.owner_delivered = delivered;
-        self.owner_took_over = 0;
         self.owner_pace_base = (Instant::now(), delivered);
     }
 
@@ -396,16 +363,14 @@ impl PieceTracker {
         });
         if let Some(piece) = again {
             self.rewalk.remove(&piece);
-            if let Some(i) = self.inflight.get_mut(&piece) {
-                if i.peer == req.peer {
-                    i.owner_took_over = 0;
-                } else if let Some(c) = i.contributors.iter_mut().find(|c| c.peer == req.peer) {
-                    c.took_over = 0;
-                    if !c.walking {
-                        c.walking = true;
-                        c.last_chunk_at = Instant::now();
-                    }
-                }
+            if let Some(i) = self.inflight.get_mut(&piece)
+                && let Some(c) = i
+                    .contributors
+                    .iter_mut()
+                    .find(|c| c.peer == req.peer && !c.walking)
+            {
+                c.walking = true;
+                c.last_chunk_at = Instant::now();
             }
             return AcquireResult::Helping(piece);
         }
@@ -520,7 +485,6 @@ impl PieceTracker {
                 ended_at_written: written,
                 last_chunk_at: old_last,
                 delivered: old_delivered,
-                took_over: 0,
                 delivered_at: old_last,
             });
         }
@@ -557,15 +521,6 @@ impl PieceTracker {
         if r == WantChunk::Request
             && let Some(info) = self.inflight.get_mut(&piece)
         {
-            if info
-                .asked
-                .get(chunk_index as usize)
-                .copied()
-                .flatten()
-                .is_some_and(|a| a != peer)
-            {
-                info.note_took_over(peer);
-            }
             info.set_asked(chunk_index, peer);
         }
         r
@@ -594,26 +549,10 @@ impl PieceTracker {
         if !endgame && info.is_asked(chunk_index) {
             return WantChunk::Skip;
         }
-        // Endgame: a chunk asked by a peer that still delivers this piece is left to it. Only an
-        // asker idle past HELPER_IDLE (or no longer the owner or a contributor) is duplicated.
-        if endgame
-            && let Some(a) = info.asked.get(chunk_index as usize).copied().flatten()
-            && (a == peer
-                || (info.delivers(a) && !self.owner_too_late(piece, info, a, chunk_index)))
-        {
-            return WantChunk::Skip;
-        }
-        // Asked by another peer (an idle owner, or a stalled asker in endgame): only a share per
-        // walk.
-        if info
-            .asked
-            .get(chunk_index as usize)
-            .copied()
-            .flatten()
-            .is_some_and(|a| a != peer)
-            && info.took_over(peer)
-                >= takeover_share(self.chunks.get_lengths().chunks_per_piece(piece))
-        {
+        // Endgame: every chunk still missing, whoever else asked it. Leaving it to an asker that
+        // "still delivers" cost seconds at the play head: a peer that just joined counts as
+        // delivering while its requests wait behind its own full window.
+        if endgame && info.asked.get(chunk_index as usize) == Some(&Some(peer)) {
             return WantChunk::Skip;
         }
         WantChunk::Request
@@ -772,7 +711,6 @@ impl PieceTracker {
         };
         // The owner always may walk its piece: no slot taken.
         if info.peer == peer {
-            info.owner_took_over = 0;
             return;
         }
         let written = info.written;
@@ -790,7 +728,6 @@ impl PieceTracker {
                 let c = &mut info.contributors[i];
                 c.walking = true;
                 c.last_chunk_at = Instant::now();
-                c.took_over = 0;
             }
             None => info.remember(Contributor::walker(peer)),
         }
@@ -1708,12 +1645,9 @@ mod tests {
             Some(ChunkMarkingResult::NotCompleted)
         ));
         assert_eq!(t.wants_chunk(p0, 3, peer(1), true), WantChunk::Skip);
-        // Endgame: asked by a delivering owner: left to it.
-        assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Skip);
-        // Asked by an owner idle past HELPER_IDLE, not written: the helper may ask too.
-        t.inflight.get_mut(&p0).unwrap().owner_last_chunk_at =
-            Instant::now() - HELPER_IDLE - Duration::from_secs(1);
+        // Endgame: asked by the owner, not written: the helper asks too, once.
         assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Request);
+        assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Skip);
         // Not a contributor: stop.
         assert_eq!(t.wants_chunk(p0, 1, peer(7), false), WantChunk::Stop);
         // A piece that never had helpers has no endgame pass.

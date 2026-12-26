@@ -70,11 +70,6 @@ fn p(t: &PieceTracker, i: u32) -> ValidPieceIndex {
     t.chunks().get_lengths().validate_piece_index(i).unwrap()
 }
 
-fn backdate_owner(t: &mut PieceTracker, piece: ValidPieceIndex, secs: u64) {
-    t.inflight.get_mut(&piece).unwrap().owner_last_chunk_at =
-        Instant::now() - Duration::from_secs(secs);
-}
-
 /// R1 (B1). Re-selecting a file while a piece is being hashed must not hand the piece out again:
 /// neither the stream priority loop nor the plain queue loop. A verified piece is never in flight.
 #[test]
@@ -217,47 +212,6 @@ fn s2_a_stealer_re_requests_what_it_asked_before() {
         "{r:?}"
     );
     assert_eq!(t.wants_chunk(p0, 3, y, false), WantChunk::Request);
-}
-
-/// R2 (S3). The endgame pass duplicates only chunks whose asker delivered nothing of this piece for
-/// HELPER_IDLE (or is gone): a healthy owner's outstanding chunks are not fetched again.
-#[test]
-fn r2_endgame_leaves_a_healthy_owners_chunks_alone() {
-    let (mut t, fi) = tracker(3);
-    let p0 = p(&t, 0);
-    assert!(matches!(
-        acquire(&mut t, &fi, peer(1), &[]),
-        AcquireResult::Reserved(_)
-    ));
-    assert_eq!(t.wants_chunk(p0, 0, peer(1), false), WantChunk::Request);
-    assert_eq!(t.wants_chunk(p0, 1, peer(1), false), WantChunk::Request);
-    let mut dup = 0;
-    for h in 2..5u8 {
-        assert!(matches!(
-            acquire(&mut t, &fi, peer(h), &[p0]),
-            AcquireResult::Helping(_)
-        ));
-        for k in (0..4).rev() {
-            let _ = t.wants_chunk(p0, k, peer(h), false);
-        }
-        for k in (0..4).rev() {
-            if t.wants_chunk(p0, k, peer(h), true) == WantChunk::Request {
-                dup += 1;
-            }
-        }
-    }
-    assert!(!t.get_inflight(p0).unwrap().owner_idle());
-    assert_eq!(dup, 0, "nobody's live outstanding chunk is fetched twice");
-    // The owner goes idle: now its chunks are duplicated (once: the asker becomes the helper).
-    backdate_owner(&mut t, p0, HELPER_IDLE.as_secs() + 1);
-    assert_eq!(t.wants_chunk(p0, 0, peer(2), true), WantChunk::Request);
-    assert_eq!(t.wants_chunk(p0, 0, peer(3), true), WantChunk::Skip);
-    // A walker that went idle too has its chunks duplicated.
-    let old = Instant::now() - Duration::from_secs(HELPER_IDLE.as_secs() + 1);
-    let c = &mut t.inflight.get_mut(&p0).unwrap().contributors[0];
-    c.last_chunk_at = old;
-    c.delivered_at = old;
-    assert_eq!(t.wants_chunk(p0, 0, peer(3), true), WantChunk::Request);
 }
 
 /// S4. A peer walking a piece of its own that nobody waits on switches, between chunks, to help a
@@ -428,38 +382,88 @@ fn s3_stale_asks_let_a_finished_walker_back_in() {
     );
 }
 
-/// One walk takes over only a share of the chunks another peer asked (an idle owner's here), so
-/// several walkers split them and one stalled walker does not hold them all.
+/// S4: a peer that left its own piece to help walks it again right after, asking exactly what was
+/// not asked yet; the piece completes with no chunk left unasked, however often it switched.
 #[test]
-fn s3_one_walk_takes_over_only_a_share() {
-    let (mut t, fi) = tracker(3);
-    let (o, h) = (peer(1), peer(2));
-    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, o, &[]) else {
+fn s4_a_left_piece_is_resumed_with_nothing_half_asked() {
+    let (mut t, fi) = tracker(4);
+    let me = peer(1);
+    let AcquireResult::Reserved(own) = acquire(&mut t, &fi, me, &[]) else {
         panic!()
     };
-    for c in 0..4 {
-        assert_eq!(t.wants_chunk(p0, c, o, false), WantChunk::Request);
+    let mut asked = vec![];
+    // Two waited pieces of other peers take it away in turn, after 1 chunk each.
+    for (k, other) in [(0u32, peer(2)), (1, peer(3))] {
+        let AcquireResult::Reserved(w) = acquire(&mut t, &fi, other, &[]) else {
+            panic!()
+        };
+        assert_eq!(t.wants_chunk(own, k, me, false), WantChunk::Request);
+        asked.push(k);
+        assert_eq!(t.switch_to_help(&[w], me, |_| true, own), Some(w));
+        assert_eq!(t.wants_chunk(w, 3, me, false), WantChunk::Request);
+        t.walk_ended(w, me);
+        // Still waited on: its own piece comes first all the same.
+        let r = acquire(&mut t, &fi, me, &[w]);
+        assert!(
+            matches!(r, AcquireResult::Helping(x) if x == own),
+            "resumes its own piece: {r:?}"
+        );
     }
-    backdate_owner(&mut t, p0, 10);
-    assert!(matches!(acquire(&mut t, &fi, h, &[p0]), AcquireResult::Helping(x) if x == p0));
-    let share = takeover_share(4);
-    let asked: u32 = (0..4)
-        .rev()
-        .map(|c| u32::from(t.wants_chunk(p0, c, h, false) == WantChunk::Request))
-        .sum();
-    assert_eq!(asked, share);
-    // A second walker takes the next share.
-    assert!(matches!(acquire(&mut t, &fi, peer(3), &[p0]), AcquireResult::Helping(x) if x == p0));
-    let asked3: u32 = (0..4)
-        .map(|c| u32::from(t.wants_chunk(p0, c, peer(3), false) == WantChunk::Request))
-        .sum();
-    assert_eq!(asked3, share.min(4 - share));
+    // The resumed walk (backward) asks the two chunks it never asked, and only those.
+    for c in (0..4).rev() {
+        if t.wants_chunk(own, c, me, false) == WantChunk::Request {
+            asked.push(c);
+        }
+    }
+    asked.sort_unstable();
+    assert_eq!(asked, [0, 1, 2, 3], "each chunk asked exactly once");
+    t.walk_ended(own, me);
+    for c in 0..3 {
+        assert!(matches!(
+            write_by(&mut t, own.get(), c, me),
+            ChunkMarkingResult::NotCompleted
+        ));
+    }
+    assert!(matches!(
+        write_by(&mut t, own.get(), 3, me),
+        ChunkMarkingResult::Completed
+    ));
 }
 
-/// A slow owner that delivers is still helped: a chunk it would reach only after OWNER_HORIZON at
-/// its pace is duplicated (from the tail), one it reaches sooner is left to it.
+/// Measured regression: in the first seconds of a waited piece its askers look delivering (their
+/// idle clock starts when they join) though none sent a byte. The endgame must not leave the
+/// chunks to them: each walker asks every chunk still missing that it did not ask itself.
 #[test]
-fn s3_a_slow_owner_is_helped_from_the_tail() {
+fn s3_endgame_duplicates_what_a_fresh_asker_has_not_delivered() {
+    let (mut t, fi) = tracker(3);
+    let o = peer(1);
+    let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, o, &[]) else {
+        panic!()
+    };
+    for c in 0..4 {
+        assert_eq!(t.wants_chunk(p0, c, o, false), WantChunk::Request);
+    }
+    assert!(!t.get_inflight(p0).unwrap().owner_idle());
+    for h in 2..5u8 {
+        assert!(matches!(
+            acquire(&mut t, &fi, peer(h), &[p0]),
+            AcquireResult::Helping(x) if x == p0
+        ));
+        let mut got = 0;
+        for endgame in [false, true] {
+            for c in (0..4).rev() {
+                got += u32::from(t.wants_chunk(p0, c, peer(h), endgame) == WantChunk::Request);
+            }
+        }
+        assert_eq!(got, 4, "walker {h}");
+        t.walk_ended(p0, peer(h));
+    }
+}
+
+/// A walker whose walk ended, with nothing written since, is let back in for chunks a slow owner
+/// would reach only after OWNER_HORIZON at its pace; not for the one it reaches next.
+#[test]
+fn s3_a_slow_owner_lets_a_finished_walker_back_in() {
     let (mut t, fi) = tracker(3);
     let (o, h) = (peer(1), peer(2));
     let AcquireResult::Reserved(p0) = acquire(&mut t, &fi, o, &[]) else {
@@ -468,20 +472,16 @@ fn s3_a_slow_owner_is_helped_from_the_tail() {
     for c in 0..4 {
         assert_eq!(t.wants_chunk(p0, c, o, false), WantChunk::Request);
     }
-    assert!(matches!(acquire(&mut t, &fi, h, &[p0]), AcquireResult::Helping(x) if x == p0));
-    // Two chunks in 2 s: a chunk a second. Chunk 3 is two chunks away, chunk 2 one.
     let _ = write_by(&mut t, p0.get(), 0, o);
     let _ = write_by(&mut t, p0.get(), 1, o);
-    t.inflight.get_mut(&p0).unwrap().owner_pace_base = (Instant::now() - Duration::from_secs(2), 0);
-    assert!(!t.get_inflight(p0).unwrap().owner_idle());
-    // Endgame, one share (4 chunks: 1) per walk.
-    assert_eq!(t.wants_chunk(p0, 3, h, true), WantChunk::Request);
-    t.walk_ended(p0, h);
-    let _ = write_by(&mut t, p0.get(), 3, h);
     assert!(matches!(acquire(&mut t, &fi, h, &[p0]), AcquireResult::Helping(x) if x == p0));
-    assert_eq!(
-        t.wants_chunk(p0, 2, h, true),
-        WantChunk::Skip,
-        "the owner reaches it next"
-    );
+    t.walk_ended(p0, h);
+    // Fast so far: both chunks left are near.
+    assert!(!t.may_help(p0, h, true));
+    // Two chunks in 2 s: chunk 3 is a second away behind chunk 2.
+    t.inflight.get_mut(&p0).unwrap().owner_pace_base = (Instant::now() - Duration::from_secs(2), 0);
+    assert!(t.may_help(p0, h, true));
+    let _ = write_by(&mut t, p0.get(), 3, o);
+    t.inflight.get_mut(&p0).unwrap().contributors[0].ended_at_written = 3;
+    assert!(!t.may_help(p0, h, true), "the owner reaches chunk 2 next");
 }
