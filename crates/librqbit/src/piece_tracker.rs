@@ -639,6 +639,9 @@ impl PieceTracker {
 
     /// Reserve a piece: remove from queue, add to inflight.
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
+        // Still in flight if its file was deselected and selected again: the last owner may have
+        // written chunks since, and the new one alone is blamed if the hash fails.
+        self.chunks.mark_piece_broken_if_not_have(piece);
         self.chunks.reserve_needed_piece(piece);
         self.rewalk.remove(&piece);
         self.inflight.insert(piece, InflightPiece::new(peer));

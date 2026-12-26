@@ -937,3 +937,23 @@ fn rv5_a_stealer_of_a_shared_piece_keeps_its_chunks() {
     assert!(matches!(r, AcquireResult::Stolen { .. }), "{r:?}");
     assert_eq!(asked(&mut t, p0, 8, 3), 5);
 }
+
+/// A piece whose file is deselected and selected again is handed out while still in flight: what
+/// the last owner wrote after that is fetched again by the new one.
+#[test]
+fn rv5_a_piece_reserved_while_in_flight_starts_from_scratch() {
+    let (mut t, fi) = tracker_n(1, 8);
+    let p0 = vp(&t, 0);
+    assert!(matches!(
+        acq(&mut t, &fi, peer(1), &[], None),
+        AcquireResult::Reserved(_)
+    ));
+    t.update_only_files(&fi, &HashSet::new()).unwrap();
+    t.update_only_files(&fi, &HashSet::from([0])).unwrap();
+    for c in 0..3 {
+        write_by(&mut t, 0, c, peer(1));
+    }
+    let r = acq(&mut t, &fi, peer(2), &[], None);
+    assert!(matches!(r, AcquireResult::Reserved(_)), "{r:?}");
+    assert_eq!(asked(&mut t, p0, 8, 2), 8);
+}
