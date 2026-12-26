@@ -170,6 +170,8 @@ async fn e2e_helper_on_waited_piece() -> anyhow::Result<()> {
     let buf = timeout(Duration::from_secs(30), reader).await???;
     let took = t0.elapsed();
     info!(?took, "piece 0 read");
+    // The slow seeder still delivered: only the completion cancels its duplicated requests.
+    assert_eq!(live.outstanding_requests(p0), 0);
     assert!(buf[..] == orig[..PIECE as usize], "piece 0 differs");
     // Half of the slow seeder's ~8 s piece time.
     assert!(took < Duration::from_secs(4), "piece 0 took {took:?}");
@@ -304,6 +306,8 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
         .await
         .context("the later peer did not complete the stalled piece")???;
     info!(took = ?t0.elapsed(), "stalled piece completed by the later peer");
+    // The stalled peers' requests for it were cancelled: their windows are free again.
+    assert_eq!(live.outstanding_requests(p0), 0);
     assert!(buf[..] == orig[..], "piece 0 differs");
     Ok(())
 }
@@ -534,4 +538,304 @@ async fn test_e2e_a_read_starting_to_wait_wakes_idle_peers() -> anyhow::Result<(
         e2e_a_read_starting_to_wait_wakes_idle_peers(),
     )
     .await?
+}
+
+async fn small_client(
+    prefix: &str,
+    torrent: &[u8],
+    peer: SocketAddr,
+    window: Option<usize>,
+    storage: Option<crate::storage::BoxStorageFactory>,
+) -> anyhow::Result<(
+    TempDir,
+    std::sync::Arc<Session>,
+    std::sync::Arc<crate::ManagedTorrent>,
+)> {
+    let dir = TempDir::with_prefix(prefix)?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        crate::SessionOptions {
+            dht: None,
+            persistence: None,
+            peer_id: Some(TestPeerMetadata::good().as_peer_id()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.to_vec()),
+            Some(crate::AddTorrentOptions {
+                paused: false,
+                initial_peers: Some(vec![peer]),
+                storage_factory: storage,
+                peer_opts: Some(crate::PeerConnectionOptions {
+                    max_request_window: window,
+                    read_write_timeout: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    handle.wait_until_initialized().await?;
+    Ok((dir, session, handle))
+}
+
+async fn torrent_of(
+    prefix: &str,
+    pieces: usize,
+) -> anyhow::Result<(TempDir, bytes::Bytes, Vec<u8>)> {
+    let files = create_default_random_dir_with_torrents(1, pieces * PIECE as usize, Some(prefix));
+    let torrent = create_torrent(
+        files.path(),
+        CreateTorrentOptions {
+            name: None,
+            piece_length: Some(PIECE),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let orig = std::fs::read(files.path().join("0.data"))?;
+    Ok((files, torrent.as_bytes()?, orig))
+}
+
+// A peer in the middle of a piece of its own, with a small window, starts on the waited piece at
+// once (between chunks), not after its own piece, and its own piece still completes.
+async fn e2e_a_busy_peer_switches_to_the_waited_piece() -> anyhow::Result<()> {
+    setup_test_logging();
+    let (files, bytes, orig) = torrent_of("test_e2e_switch", 2).await?;
+    let meta = |stall: u8, delay: u8| TestPeerMetadata {
+        server_id: 0,
+        max_random_sleep_ms: 0,
+        stall_after_chunks: stall,
+        delay_per_chunk: delay,
+    };
+    let (_a, stalled) = seeder(files.path(), &bytes, 16071, meta(2, 0)).await?;
+    // 64 chunks at 100 ms: 6.4 s for a piece.
+    let (_b, busy) = seeder(files.path(), &bytes, 16072, meta(0, 1)).await?;
+    let (_dir, _client, handle) =
+        small_client("test_e2e_switch_client", &bytes, stalled, Some(4), None).await?;
+    let live = handle.live().context("not live")?;
+    wait(&handle, "the stalled peer holds piece 0", &|h| {
+        h.owner == stalled && h.owner_delivered == 2
+    })
+    .await?;
+    live.add_peer_if_not_seen(busy)?;
+    timeout(Duration::from_secs(30), async {
+        while !handle
+            .inflight_holder(1)
+            .is_some_and(|h| h.owner == busy && h.owner_delivered >= 2)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the busy peer never started piece 1")?;
+    let mut stream = handle.clone().stream(0).await?;
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 2 * PIECE as usize];
+        stream.read_exact(&mut buf).await.map(|_| buf)
+    });
+    wait(&handle, "the busy peer delivers piece 0", &|h| {
+        h.walkers.iter().any(|w| w.peer == busy && w.delivered >= 1)
+    })
+    .await?;
+    let own = handle.inflight_holder(1).context("piece 1 not in flight")?;
+    assert!(
+        own.owner == busy && own.owner_delivered < 32,
+        "its own piece came first: {own:?}"
+    );
+    let buf = timeout(Duration::from_secs(40), reader)
+        .await
+        .context("not read")???;
+    assert!(buf[..] == orig[..], "data differs");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_a_busy_peer_switches_to_the_waited_piece() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(120),
+        e2e_a_busy_peer_switches_to_the_waited_piece(),
+    )
+    .await?
+}
+
+/// Filesystem storage whose next read fails once armed.
+#[derive(Clone, Default)]
+struct FailingRead {
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct FailingReadStorage<U> {
+    u: U,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::storage::StorageFactory for FailingRead {
+    type Storage = FailingReadStorage<crate::storage::filesystem::FilesystemStorage>;
+
+    fn create(
+        &self,
+        shared: &crate::ManagedTorrentShared,
+        metadata: &crate::torrent_state::TorrentMetadata,
+    ) -> anyhow::Result<Self::Storage> {
+        Ok(FailingReadStorage {
+            u: crate::storage::filesystem::FilesystemStorageFactory::default()
+                .create(shared, metadata)?,
+            armed: self.armed.clone(),
+        })
+    }
+
+    fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+        use crate::storage::StorageFactoryExt;
+        self.clone().boxed()
+    }
+}
+
+impl<U: crate::storage::TorrentStorage> crate::storage::TorrentStorage for FailingReadStorage<U> {
+    fn init(
+        &mut self,
+        shared: &crate::ManagedTorrentShared,
+        metadata: &crate::torrent_state::TorrentMetadata,
+    ) -> anyhow::Result<()> {
+        self.u.init(shared, metadata)
+    }
+    fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("injected read failure");
+        }
+        self.u.pread_exact(file_id, offset, buf)
+    }
+    fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        self.u.pwrite_all(file_id, offset, buf)
+    }
+    fn remove_file(&self, file_id: usize, filename: &std::path::Path) -> anyhow::Result<()> {
+        self.u.remove_file(file_id, filename)
+    }
+    fn remove_directory_if_empty(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        self.u.remove_directory_if_empty(path)
+    }
+    fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        self.u.ensure_file_length(file_id, length)
+    }
+    fn take(&self) -> anyhow::Result<Box<dyn crate::storage::TorrentStorage>> {
+        Ok(Box::new(FailingReadStorage {
+            u: self.u.take()?,
+            armed: self.armed.clone(),
+        }))
+    }
+}
+
+// The hash check of a complete piece fails to read the file (no verdict): the piece is queued
+// again and another peer fetches it, instead of staying "being hashed" for good.
+async fn e2e_a_piece_without_a_verdict_is_fetched_again() -> anyhow::Result<()> {
+    use crate::storage::StorageFactoryExt;
+    setup_test_logging();
+    let (files, bytes, orig) = torrent_of("test_e2e_verdict", 1).await?;
+    // Slow enough to arm the failure while the piece is in flight (64 chunks at 100 ms).
+    let slow = TestPeerMetadata {
+        server_id: 0,
+        max_random_sleep_ms: 0,
+        stall_after_chunks: 0,
+        delay_per_chunk: 1,
+    };
+    let (_a, first) = seeder(files.path(), &bytes, 16081, slow).await?;
+    let (_b, second) = seeder(files.path(), &bytes, 16082, TestPeerMetadata::good()).await?;
+    let storage = FailingRead::default();
+    let armed = storage.armed.clone();
+    let (_dir, _client, handle) = small_client(
+        "test_e2e_verdict_client",
+        &bytes,
+        first,
+        None,
+        Some(storage.boxed()),
+    )
+    .await?;
+    wait(&handle, "piece 0 in flight", &|h| h.owner_delivered >= 1).await?;
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    timeout(Duration::from_secs(30), async {
+        while armed.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the hash check never read the file")?;
+    handle
+        .live()
+        .context("not live")?
+        .add_peer_if_not_seen(second)?;
+    let mut stream = handle.clone().stream(0).await?;
+    let mut buf = vec![0u8; PIECE as usize];
+    timeout(Duration::from_secs(20), stream.read_exact(&mut buf))
+        .await
+        .context("the piece was never fetched again")??;
+    assert!(buf[..] == orig[..], "data differs");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_a_piece_without_a_verdict_is_fetched_again() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(120),
+        e2e_a_piece_without_a_verdict_is_fetched_again(),
+    )
+    .await?
+}
+
+/// Measurement (ignored): seeders of given pace, one sequential reader of the whole file.
+/// RV2_DELAYS: 100 ms a chunk for each seeder ("1,1,1,2,2,3,3"); RV2_WINDOW; RV2_MIB;
+/// RV2_NOHELP=1: waited pieces off (no helpers, no switch).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn measure_swarm_with_reader() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let var = |n: &str, d: &str| std::env::var(n).unwrap_or_else(|_| d.to_owned());
+    let mib: usize = var("RV2_MIB", "12").parse()?;
+    let (files, bytes, _) = torrent_of("measure", mib).await?;
+    let mut keep = vec![];
+    let mut addrs = vec![];
+    for (i, d) in var("RV2_DELAYS", "1,1,1,2,2,3,3").split(',').enumerate() {
+        let meta = TestPeerMetadata {
+            server_id: 0,
+            max_random_sleep_ms: 0,
+            stall_after_chunks: 0,
+            delay_per_chunk: d.parse()?,
+        };
+        let (s, a) = seeder(files.path(), &bytes, 16300 + u16::try_from(i)?, meta).await?;
+        keep.push(s);
+        addrs.push(a);
+    }
+    let window = std::env::var("RV2_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let t0 = Instant::now();
+    let (_dir, _client, handle) =
+        small_client("measure_client", &bytes, addrs[0], window, None).await?;
+    let live = handle.live().context("not live")?;
+    for a in &addrs[1..] {
+        live.add_peer_if_not_seen(*a)?;
+    }
+    let mut stream = handle.clone().stream(0).await?;
+    let mut buf = vec![0u8; PIECE as usize];
+    let mut at = vec![];
+    for _ in 0..mib {
+        stream.read_exact(&mut buf).await?;
+        at.push(t0.elapsed().as_secs_f32());
+    }
+    handle.wait_until_completed().await?;
+    let total = t0.elapsed().as_secs_f32();
+    let gap = at.windows(2).map(|w| w[1] - w[0]).fold(0f32, f32::max);
+    println!(
+        "MEASURE nohelp={} window={window:?} first={:.1} maxgap={gap:.1} all={total:.1}",
+        std::env::var_os("RV2_NOHELP").is_some(),
+        at[0],
+    );
+    Ok(())
 }

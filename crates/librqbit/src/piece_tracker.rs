@@ -54,6 +54,14 @@ pub struct Contributor {
     /// delivers ([`InflightPiece::delivers`]). Unlike `last_chunk_at` not reset by a new walk,
     /// so a stalled peer that walks again does not look delivering.
     delivered_at: Instant,
+    /// Since when, and from which `delivered`, the pace of its current walk is measured.
+    pace_base: (Instant, u32),
+}
+
+/// Time per chunk since `base` (None before 2 chunks).
+fn pace((since, from): (Instant, u32), delivered: u32) -> Option<Duration> {
+    let n = delivered.saturating_sub(from);
+    (n >= 2).then(|| since.elapsed() / n)
 }
 
 impl Contributor {
@@ -65,7 +73,15 @@ impl Contributor {
             last_chunk_at: Instant::now(),
             delivered: 0,
             delivered_at: Instant::now(),
+            pace_base: (Instant::now(), 0),
         }
+    }
+
+    /// Walk (again) from now: a fresh idle clock and pace.
+    fn start_walk(&mut self) {
+        self.walking = true;
+        self.last_chunk_at = Instant::now();
+        self.pace_base = (Instant::now(), self.delivered);
     }
 }
 
@@ -95,9 +111,9 @@ pub struct InflightPiece {
     owner_pace_base: (Instant, u32),
 }
 
-/// An owner that delivers but would reach a chunk it asked only after this long (at its pace so
-/// far) has that chunk duplicated: a slow owner of a waited piece is helped from the tail.
-pub const OWNER_HORIZON: Duration = Duration::from_secs(1);
+/// A chunk of a waited piece whose asker delivers but would reach it only after this long (at its
+/// pace so far) lets a finished walker in again: a slow asker is helped from its far end.
+pub const PACE_HORIZON: Duration = Duration::from_secs(1);
 
 impl InflightPiece {
     fn new(peer: PeerHandle) -> Self {
@@ -114,11 +130,22 @@ impl InflightPiece {
         }
     }
 
-    /// Time per chunk of the current owner so far (None before it wrote 2 chunks).
-    fn owner_pace(&self) -> Option<Duration> {
-        let (since, base) = self.owner_pace_base;
-        let n = self.owner_delivered.saturating_sub(base);
-        (n >= 2).then(|| since.elapsed() / n)
+    /// Time per chunk of the owner, or of a contributor's current walk, so far.
+    fn pace_of(&self, peer: PeerHandle) -> Option<Duration> {
+        if peer == self.peer {
+            return pace(self.owner_pace_base, self.owner_delivered);
+        }
+        let c = self.contributors.iter().find(|c| c.peer == peer)?;
+        pace(c.pace_base, c.delivered)
+    }
+
+    /// Nobody wrote a chunk of the piece, or started a walk on it, for [`HELPER_IDLE`].
+    fn quiet(&self) -> bool {
+        self.owner_idle()
+            && self
+                .contributors
+                .iter()
+                .all(|c| c.last_chunk_at.elapsed() > HELPER_IDLE)
     }
 
     /// The owner wrote nothing of this piece for [`HELPER_IDLE`].
@@ -218,7 +245,10 @@ pub struct TakenPiece {
     /// Time since the current owner got the piece.
     pub elapsed: Duration,
     /// Owner and helpers at completion (the completer among them).
+    /// The owner is the first.
     pub contributors: Vec<PeerHandle>,
+    /// What the whole piece would have taken its owner at its pace (None: under 2 chunks).
+    pub owner_piece_time: Option<Duration>,
     /// Whether more than one peer may have written its chunks.
     pub shared: bool,
 }
@@ -287,7 +317,8 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
-    /// Pieces that failed their hash after more than one peer wrote them: single-source from now on.
+    /// Pieces that failed their hash after more than one peer wrote them: single-source until they
+    /// complete.
     no_share: HashSet<ValidPieceIndex>,
     /// In-flight pieces whose requests were reset (a contributor left): the next contributor to
     /// ask for work walks them again.
@@ -369,8 +400,7 @@ impl PieceTracker {
                     .iter_mut()
                     .find(|c| c.peer == req.peer && !c.walking)
             {
-                c.walking = true;
-                c.last_chunk_at = Instant::now();
+                c.start_walk();
             }
             return AcquireResult::Helping(piece);
         }
@@ -386,6 +416,20 @@ impl PieceTracker {
                 self.join_help(piece, req.peer);
                 return AcquireResult::Helping(piece);
             }
+        }
+
+        // 0c. A shared piece nobody waits on any more, on which nobody makes progress: its owner,
+        // or a past contributor, walks it again for the chunks a stalled peer was asked (or
+        // nobody was). One at a time: the walk itself ends the silence.
+        if let Some(piece) = self.quiet_shared_piece(req.peer) {
+            if let Some(i) = self.inflight.get_mut(&piece) {
+                if i.peer == req.peer {
+                    i.owner_last_chunk_at = Instant::now();
+                } else if let Some(c) = i.contributors.iter_mut().find(|c| c.peer == req.peer) {
+                    c.start_walk();
+                }
+            }
+            return AcquireResult::Helping(piece);
         }
 
         // 1. Try steal with 10x threshold (very slow peer)
@@ -425,6 +469,17 @@ impl PieceTracker {
         }
 
         AcquireResult::NoneAvailable
+    }
+
+    /// Step 0c for `peer`: see there. A peer with undelivered asks of its own on the piece is not
+    /// let in (it is, or was, what the piece waits for).
+    fn quiet_shared_piece(&self, peer: PeerHandle) -> Option<ValidPieceIndex> {
+        self.inflight
+            .iter()
+            .filter(|(_, i)| i.shared && i.is_contributor(peer) && i.quiet())
+            .map(|(p, i)| (*p, i))
+            .find(|(p, i)| !self.has_own_outstanding(*p, i, peer) && self.has_work_for(*p, i, peer))
+            .map(|(p, _)| p)
     }
 
     /// Reserve a piece: remove from queue, add to inflight.
@@ -486,6 +541,7 @@ impl PieceTracker {
                 last_chunk_at: old_last,
                 delivered: old_delivered,
                 delivered_at: old_last,
+                pace_base: (old_last, old_delivered),
             });
         }
         // The old owner's requests are cancelled (on_steal): its chunks are re-askable. The
@@ -510,23 +566,44 @@ impl PieceTracker {
     /// contributor asked for it. With `endgame` (a second pass, only for a piece that had
     /// helpers) chunks asked by others but not written yet are requested too, so one stalled
     /// contributor cannot hold the piece.
-    pub fn wants_chunk(
+    ///
+    /// The second value: the peer this ask takes the chunk over from, if that peer went silent on
+    /// the piece (no chunk for [`HELPER_IDLE`]): send it Cancel. A live asker keeps its request.
+    pub fn request_chunk(
+        &mut self,
+        piece: ValidPieceIndex,
+        chunk_index: u32,
+        peer: PeerHandle,
+        endgame: bool,
+    ) -> (WantChunk, Option<PeerHandle>) {
+        let r = self.peek_chunk(piece, chunk_index, peer, endgame);
+        let mut from = None;
+        if r == WantChunk::Request
+            && let Some(info) = self.inflight.get_mut(&piece)
+        {
+            from = info
+                .asked
+                .get(chunk_index as usize)
+                .copied()
+                .flatten()
+                .filter(|a| *a != peer && !info.delivers(*a));
+            info.set_asked(chunk_index, peer);
+        }
+        (r, from)
+    }
+
+    #[cfg(test)]
+    fn wants_chunk(
         &mut self,
         piece: ValidPieceIndex,
         chunk_index: u32,
         peer: PeerHandle,
         endgame: bool,
     ) -> WantChunk {
-        let r = self.peek_chunk(piece, chunk_index, peer, endgame);
-        if r == WantChunk::Request
-            && let Some(info) = self.inflight.get_mut(&piece)
-        {
-            info.set_asked(chunk_index, peer);
-        }
-        r
+        self.request_chunk(piece, chunk_index, peer, endgame).0
     }
 
-    /// [`Self::wants_chunk`] without recording anything (asked before waiting for a slot).
+    /// [`Self::request_chunk`] without recording anything (asked before waiting for a slot).
     pub fn peek_chunk(
         &self,
         piece: ValidPieceIndex,
@@ -572,6 +649,9 @@ impl PieceTracker {
         contributors.insert(0, inflight.peer);
         Some(TakenPiece {
             elapsed: inflight.started.elapsed(),
+            owner_piece_time: inflight
+                .pace_of(inflight.peer)
+                .map(|p| p * self.chunks.get_lengths().chunks_per_piece(piece)),
             contributors,
             shared: inflight.shared,
         })
@@ -580,6 +660,7 @@ impl PieceTracker {
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
         self.hashing.remove(&piece);
+        self.no_share.remove(&piece);
         // A verified piece is never in flight, whatever reserved it meanwhile.
         self.inflight.remove(&piece);
         self.rewalk.remove(&piece);
@@ -618,6 +699,25 @@ impl PieceTracker {
         Some(w)
     }
 
+    /// `peer` switched to a waited piece: its asks on the pieces it owns that nobody waits on are
+    /// forgotten, and those pieces walked again later. The caller sends Cancel for its requests
+    /// of the returned pieces, so the waited chunks are next in line at the peer.
+    pub fn leave_unwaited(
+        &mut self,
+        peer: PeerHandle,
+        waited: &[ValidPieceIndex],
+    ) -> Vec<ValidPieceIndex> {
+        let mut left = Vec::new();
+        for (p, info) in self.inflight.iter_mut() {
+            if info.peer == peer && !waited.contains(p) && info.asked.contains(&Some(peer)) {
+                info.forget_asked_by(peer);
+                left.push(*p);
+            }
+        }
+        self.rewalk.extend(left.iter().copied());
+        left
+    }
+
     /// Step 0b for one waited piece: `peer` may walk it as a helper now (under the cap, or by
     /// displacing a walker idle past HELPER_IDLE; a peer whose walk ended only after progress).
     fn may_help(&self, piece: ValidPieceIndex, peer: PeerHandle, has: bool) -> bool {
@@ -643,35 +743,34 @@ impl PieceTracker {
         info.walking() < MAX_HELPERS || info.idlest_walker().is_some()
     }
 
-    /// A chunk of the piece not written and that `peer` would ask now: not asked, or asked by
-    /// another peer that no longer delivers it (the endgame leaves a delivering peer's asks
-    /// alone, so a walk can end with asks that go stale later).
-    /// `asker` is the owner and, at its pace so far, reaches `chunk` (its chunks come in order)
-    /// only after [`OWNER_HORIZON`].
-    fn owner_too_late(
+    /// `asker` delivers, but at its pace so far reaches `chunk` only after [`PACE_HORIZON`]. Its
+    /// chunks come in the order it asked them: the owner's forward, a helper's backward.
+    fn too_late(
         &self,
         piece: ValidPieceIndex,
         info: &InflightPiece,
         asker: PeerHandle,
         chunk: u32,
     ) -> bool {
-        if asker != info.peer {
-            return false;
-        }
-        let Some(pace) = info.owner_pace() else {
+        let Some(pace) = info.pace_of(asker) else {
             return false;
         };
-        let before = info.asked[..(chunk as usize).min(info.asked.len())]
+        let before = info
+            .asked
             .iter()
             .enumerate()
+            .map(|(i, a)| (u32::try_from(i).unwrap_or(u32::MAX), a))
             .filter(|(i, a)| {
                 **a == Some(asker)
-                    && !self
-                        .chunks
-                        .is_chunk_downloaded(piece, u32::try_from(*i).unwrap_or(u32::MAX))
+                    && if asker == info.peer {
+                        *i < chunk
+                    } else {
+                        *i > chunk
+                    }
+                    && !self.chunks.is_chunk_downloaded(piece, *i)
             })
             .count();
-        pace * u32::try_from(before).unwrap_or(u32::MAX) >= OWNER_HORIZON
+        pace * u32::try_from(before).unwrap_or(u32::MAX) >= PACE_HORIZON
     }
 
     fn has_own_outstanding(
@@ -688,6 +787,8 @@ impl PieceTracker {
         })
     }
 
+    /// A chunk of the piece not written and that `peer` would ask now: not asked, or asked by
+    /// another peer that no longer delivers it or reaches it late.
     fn has_work_for(&self, piece: ValidPieceIndex, info: &InflightPiece, peer: PeerHandle) -> bool {
         // Over the chunks some walk reached (a walk asks every chunk it does not skip): a None
         // there is an ask forgotten since (its asker died, choked, was displaced).
@@ -696,9 +797,7 @@ impl PieceTracker {
             !self.chunks.is_chunk_downloaded(piece, i)
                 && match *a {
                     None => true,
-                    Some(a) => {
-                        a != peer && (!info.delivers(a) || self.owner_too_late(piece, info, a, i))
-                    }
+                    Some(a) => a != peer && (!info.delivers(a) || self.too_late(piece, info, a, i)),
                 }
         })
     }
@@ -725,9 +824,7 @@ impl PieceTracker {
         }
         match info.contributors.iter().position(|c| c.peer == peer) {
             Some(i) => {
-                let c = &mut info.contributors[i];
-                c.walking = true;
-                c.last_chunk_at = Instant::now();
+                info.contributors[i].start_walk();
             }
             None => info.remember(Contributor::walker(peer)),
         }
@@ -938,6 +1035,10 @@ impl PieceTracker {
 #[cfg(test)]
 #[path = "piece_tracker_review_tests.rs"]
 mod review_tests;
+
+#[cfg(test)]
+#[path = "piece_tracker_review2_tests.rs"]
+mod review2_tests;
 
 #[cfg(test)]
 mod tests {

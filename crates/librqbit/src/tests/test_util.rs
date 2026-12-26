@@ -227,3 +227,35 @@ pub async fn wait_until_i_am_the_last_task() -> anyhow::Result<()> {
     )
     .await
 }
+
+/// The seeders' upload queues in tests, by the seeder's peer id, piece and offset: (requests
+/// queued, of those cancelled). Seeders in tests honour Cancel as real clients do (librqbit itself
+/// ignores it), so what a Cancel gains or costs can be measured.
+#[allow(clippy::type_complexity)]
+static UPLOADS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<(Id20, u32, u32), (u32, u32)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub fn upload_requested(seeder: Id20, piece: u32, offset: u32) {
+    UPLOADS.lock().entry((seeder, piece, offset)).or_default().0 += 1;
+}
+
+pub fn upload_cancelled(seeder: Id20, piece: u32, offset: u32) {
+    if let Some((queued, cancelled)) = UPLOADS.lock().get_mut(&(seeder, piece, offset))
+        && cancelled < queued
+    {
+        *cancelled += 1;
+    }
+}
+
+/// The next queued request for the chunk is up: whether to send it (not cancelled).
+pub fn upload_send(seeder: Id20, piece: u32, offset: u32) -> bool {
+    let mut g = UPLOADS.lock();
+    let Some((queued, cancelled)) = g.get_mut(&(seeder, piece, offset)) else {
+        return true;
+    };
+    *queued = queued.saturating_sub(1);
+    let send = *cancelled == 0;
+    *cancelled = cancelled.saturating_sub(1);
+    send
+}

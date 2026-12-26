@@ -413,6 +413,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                             // This is poor-mans fault injection for running e2e tests.
                             use crate::tests::test_util::TestPeerMetadata;
                             let tpm = TestPeerMetadata::from_peer_id(self.peer_id);
+                            // Cancelled meanwhile: not sent, as real clients do.
+                            if !crate::tests::test_util::upload_send(
+                                self.peer_id,
+                                chunk.piece_index.get(),
+                                chunk.offset,
+                            ) {
+                                continue;
+                            }
                             if tpm.stall_after_chunks > 0 {
                                 test_chunks_served += 1;
                                 if test_chunks_served > u32::from(tpm.stall_after_chunks) {

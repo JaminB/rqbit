@@ -91,7 +91,7 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
-    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker, WantChunk},
+    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker, TakenPiece, WantChunk},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -217,6 +217,22 @@ pub struct TorrentStateLive {
 }
 
 impl TorrentStateLive {
+    /// Requests for the piece still outstanding with any peer.
+    #[cfg(test)]
+    pub(crate) fn outstanding_requests(&self, piece: ValidPieceIndex) -> usize {
+        self.peers
+            .states
+            .iter()
+            .filter_map(|p| {
+                p.value().get_live().map(|l| {
+                    l.inflight_requests()
+                        .filter(|r| r.piece_index == piece)
+                        .count()
+                })
+            })
+            .sum()
+    }
+
     fn max_request_window(&self) -> usize {
         self.shared
             .options
@@ -1075,6 +1091,12 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
         match message {
             Message::Request(request) => {
+                #[cfg(test)]
+                crate::tests::test_util::upload_requested(
+                    self.state.shared.peer_id,
+                    request.index,
+                    request.begin,
+                );
                 self.on_download_request(request)
                     .context("on_download_request")?;
             }
@@ -1095,7 +1117,13 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::NotInterested => {
                 trace!("received \"not interested\", but we don't process it yet")
             }
-            Message::Cancel(_) => {
+            Message::Cancel(_request) => {
+                #[cfg(test)]
+                crate::tests::test_util::upload_cancelled(
+                    self.state.shared.peer_id,
+                    _request.index,
+                    _request.begin,
+                );
                 trace!("received \"cancel\", but we don't process it yet")
             }
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Request(
@@ -1641,10 +1669,10 @@ impl PeerHandler {
         }
     }
 
-    // The job of this is to request chunks and also to keep peer alive.
-    // The moment this ends, the peer is disconnected.
     /// Between chunks of `current` (a piece of our own): if a read waits on another piece this
     /// peer has and could help with under the cap, join it as a helper. Cheap when no read waits.
+    /// Its unserved requests of its own unwaited pieces are cancelled (and asked again later): the
+    /// waited chunks would queue behind them at the peer.
     fn switch_to_help(&self, current: ValidPieceIndex) -> crate::Result<Option<ValidPieceIndex>> {
         let waited: Vec<ValidPieceIndex> = self
             .state
@@ -1678,13 +1706,27 @@ impl PeerHandler {
         {
             return Ok(None);
         }
-        Ok(self
-            .state
-            .lock_write("switch_to_help")
-            .get_pieces_mut()?
-            .switch_to_help(&waited, self.addr, has_it, current))
+        let (to, left) = {
+            let mut g = self.state.lock_write("switch_to_help");
+            let pieces = g.get_pieces_mut()?;
+            match pieces.switch_to_help(&waited, self.addr, has_it, current) {
+                Some(w) => (w, pieces.leave_unwaited(self.addr, &waited)),
+                None => return Ok(None),
+            }
+        };
+        // Outside the state lock (peers first, then state).
+        self.state
+            .peers
+            .with_live_mut(self.addr, "cancel_on_switch", |live| {
+                for p in left {
+                    live.cancel_inflight_requests_for_piece(p);
+                }
+            });
+        Ok(Some(to))
     }
 
+    // The job of this is to request chunks and also to keep peer alive.
+    // The moment this ends, the peer is disconnected.
     async fn task_peer_chunk_requester(&self) -> crate::Result<()> {
         let handle = self.addr;
         // A waited piece to help next, chosen between chunks of a piece of our own.
@@ -1773,7 +1815,7 @@ impl PeerHandler {
             };
 
             // The owner walks the chunks forward, a helper backward, so they meet once. Each
-            // chunk is asked for only if nobody asked yet (wants_chunk). A piece that had
+            // chunk is asked for only if nobody asked yet (request_chunk). A piece that had
             // helpers gets a second pass (endgame) for chunks asked by others and still missing.
             let chunks: Vec<ChunkInfo> = self.state.lengths.iter_chunk_infos(next).collect();
             'piece: for endgame in [false, true] {
@@ -1822,12 +1864,26 @@ impl PeerHandler {
 
                     // The piece may have been stolen, completed or released while we waited
                     // for a slot; the chunk may be written or asked for by another helper.
-                    match self
+                    //
+                    // No await between request_chunk (the ask is recorded) and
+                    // add_inflight_request, and both stay in this future, which shares one task
+                    // with the reader: a Choke handled in between would forget the ask, then the
+                    // request would enter our queue though the remote drops it, and nobody would
+                    // ever ask the chunk again.
+                    let (want, taken_from) = self
                         .state
-                        .lock_write("wants_chunk")
+                        .lock_write("request_chunk")
                         .get_pieces_mut()?
-                        .wants_chunk(next, chunk.chunk_index, handle, endgame)
-                    {
+                        .request_chunk(next, chunk.chunk_index, handle, endgame);
+                    // The peer it was asked of went silent on this piece: not needed from it.
+                    if let Some(from) = taken_from {
+                        self.state
+                            .peers
+                            .with_live_mut(from, "cancel_on_takeover", |live| {
+                                live.cancel_inflight_request(&chunk)
+                            });
+                    }
+                    match want {
                         WantChunk::Request => {}
                         WantChunk::Skip => continue,
                         WantChunk::Stop => break 'piece,
@@ -1974,7 +2030,6 @@ impl PeerHandler {
         fn write_to_disk(
             state: &TorrentStateLive,
             addr: PeerHandle,
-            counters: &AtomicPeerCounters,
             piece: &Piece<ByteBuf<'_>>,
             chunk_info: &ChunkInfo,
         ) -> anyhow::Result<()> {
@@ -2176,7 +2231,11 @@ impl PeerHandler {
                         Ordering::Relaxed,
                     );
 
-                    credit_piece_time(counters, taken.shared, piece_len, full_piece_download_time);
+                    if let Some((who, t)) = piece_time_credit(&taken) {
+                        state
+                            .peers
+                            .with_peer(who, |p| p.stats.counters.on_piece_completed(piece_len, t));
+                    }
                     state.peers.reset_peer_backoff(addr);
 
                     trace!(piece = index, "successfully downloaded and verified");
@@ -2222,7 +2281,7 @@ impl PeerHandler {
             .shared
             .spawner
             .block_in_place_with_semaphore(|| {
-                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
+                write_to_disk(&self.state, self.addr, &piece, &chunk_info)
             })
             .await
             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
@@ -2345,11 +2404,16 @@ fn under_piece_write_lock<R>(lock: Option<&RwLock<()>>, f: impl FnOnce() -> R) -
     f()
 }
 
-/// Per-peer piece time: not for a shared piece (the time is not one peer's).
-fn credit_piece_time(counters: &AtomicPeerCounters, shared: bool, piece_len: u64, t: Duration) {
-    if !shared {
-        counters.on_piece_completed(piece_len, t);
-    }
+/// Whose piece time a completed piece gives: its owner's. Of a shared piece the time is not one
+/// peer's: the owner's pace over the whole piece counts, so a peer whose pieces are all helped
+/// still has a piece time to steal with.
+fn piece_time_credit(taken: &TakenPiece) -> Option<(PeerHandle, Duration)> {
+    let t = if taken.shared {
+        taken.owner_piece_time?
+    } else {
+        taken.elapsed
+    };
+    Some((*taken.contributors.first()?, t))
 }
 
 #[cfg(test)]
@@ -2390,14 +2454,24 @@ mod helper_seam_tests {
     }
 
     #[test]
-    fn a_shared_piece_gives_no_piece_time() {
-        let c = AtomicPeerCounters::default();
-        credit_piece_time(&c, true, 1 << 20, Duration::from_secs(1));
-        assert_eq!(c.average_piece_download_time(), None);
-        credit_piece_time(&c, false, 1 << 20, Duration::from_secs(1));
+    fn a_shared_piece_credits_its_owners_pace() {
+        let owner: PeerHandle = "127.0.0.1:1".parse().unwrap();
+        let mut taken = TakenPiece {
+            elapsed: Duration::from_secs(1),
+            contributors: vec![owner, "127.0.0.1:2".parse().unwrap()],
+            owner_piece_time: Some(Duration::from_secs(8)),
+            shared: false,
+        };
         assert_eq!(
-            c.average_piece_download_time(),
-            Some(Duration::from_secs(1))
+            piece_time_credit(&taken),
+            Some((owner, Duration::from_secs(1)))
         );
+        taken.shared = true;
+        assert_eq!(
+            piece_time_credit(&taken),
+            Some((owner, Duration::from_secs(8)))
+        );
+        taken.owner_piece_time = None;
+        assert_eq!(piece_time_credit(&taken), None);
     }
 }

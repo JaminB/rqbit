@@ -80,6 +80,8 @@ impl TorrentStreams {
         self.streams
             .iter()
             .filter(|s| s.value().waker.is_some())
+            // Measurement only: as if no read waited.
+            .filter(|_| !cfg!(test) || std::env::var_os("RV2_NOHELP").is_none())
             .filter_map(|s| s.value().current_piece(lengths).map(|p| p.id))
     }
 
