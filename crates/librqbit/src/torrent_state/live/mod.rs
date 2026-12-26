@@ -247,6 +247,14 @@ impl TorrentStateLive {
             .unwrap_or(false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn peer_counters(
+        &self,
+        peer: PeerHandle,
+    ) -> Option<Arc<peer::stats::atomic::PeerCountersAtomic>> {
+        self.peers.with_peer(peer, |p| p.stats.counters.clone())
+    }
+
     fn max_request_window(&self) -> usize {
         self.shared
             .options

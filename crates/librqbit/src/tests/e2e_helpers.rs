@@ -934,6 +934,68 @@ async fn test_e2e_a_piece_without_a_verdict_is_fetched_again() -> anyhow::Result
     .await?
 }
 
+fn meta(stall: u8, delay: u8) -> TestPeerMetadata {
+    TestPeerMetadata {
+        server_id: 0,
+        max_random_sleep_ms: 0,
+        stall_after_chunks: stall,
+        delay_per_chunk: delay,
+    }
+}
+
+// No reader. A peer sends corrupt chunks of a piece and stalls; another steals the piece. The
+// stealer is not blamed for those chunks: it fetches the piece itself and stays connected.
+async fn e2e_a_stealer_is_not_blamed_for_the_old_owner() -> anyhow::Result<()> {
+    setup_test_logging();
+    let (files, bytes, orig) = torrent_of("test_e2e_blame", 4).await?;
+    let bad_dir = TempDir::with_prefix("test_e2e_blame_bad")?;
+    std::fs::write(bad_dir.path().join("0.data"), &orig)?;
+    let (_a, bad) = seeder(bad_dir.path(), &bytes, 16351, meta(8, 0)).await?;
+    // It checked its files; from now on it sends piece 0 wrong.
+    let mut data = orig.clone();
+    data[..PIECE as usize].fill(0x55);
+    std::fs::write(bad_dir.path().join("0.data"), &data)?;
+    let (_b, good) = seeder(files.path(), &bytes, 16352, TestPeerMetadata::good()).await?;
+    // The window keeps the bad peer on piece 0.
+    let (dir, _client, handle) =
+        small_client("test_e2e_blame_client", &bytes, bad, Some(8), None).await?;
+    let live = handle.live().context("not live")?;
+    wait(&handle, "the bad peer sent its chunks", &|h| {
+        h.owner == bad && h.owner_delivered == 8
+    })
+    .await?;
+    live.add_peer_if_not_seen(good)?;
+    timeout(Duration::from_secs(60), handle.wait_until_completed())
+        .await
+        .context("not completed")??;
+    let counters = |p| {
+        use std::sync::atomic::Ordering::Relaxed;
+        live.peer_counters(p)
+            .map(|c| (c.times_i_stole.load(Relaxed), c.errors.load(Relaxed)))
+    };
+    // It may steal again: the bad peer takes another piece once the first is gone.
+    let (stolen, errors) = counters(good).context("the good peer is gone")?;
+    assert!(
+        stolen >= 1 && errors == 0,
+        "{stolen} stolen, {errors} errors"
+    );
+    assert!(
+        std::fs::read(dir.path().join("0.data"))? == orig,
+        "data differs"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_a_stealer_is_not_blamed_for_the_old_owner() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(300),
+        e2e_a_stealer_is_not_blamed_for_the_old_owner(),
+    )
+    .await?
+}
+
 /// Measurement (ignored): seeders of given pace, one sequential reader of the whole file.
 /// RV2_DELAYS: 100 ms a chunk for each seeder ("1,1,1,2,2,3,3"); RV2_WINDOW; RV2_MIB.
 #[tokio::test(flavor = "multi_thread")]

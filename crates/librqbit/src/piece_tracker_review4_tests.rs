@@ -858,3 +858,82 @@ fn rv4_a_stealer_that_helped_was_on_the_piece_since_it_joined() {
     let taken = t.take_inflight(p0).unwrap();
     assert!(taken.owner_piece_time.unwrap() >= Duration::from_secs(20));
 }
+
+/// `who` walks the whole piece: how many chunks it asks.
+fn asked(t: &mut PieceTracker, p: ValidPieceIndex, cpp: u32, who: u8) -> usize {
+    (0..cpp)
+        .filter(|&c| t.request_chunk(p, c, peer(who), false, false) == WantChunk::Request)
+        .count()
+}
+
+/// The peer that completes an unshared piece is dropped if its hash fails: a stealer fetches every
+/// chunk itself, also those the old owner wrote. The same on a refetch after a failed hash.
+#[test]
+fn rv5_a_stealer_of_an_unshared_piece_fetches_every_chunk() {
+    for refetch in [false, true] {
+        let (mut t, fi) = tracker_n(1, 8);
+        let p0 = vp(&t, 0);
+        if refetch {
+            assert!(matches!(
+                acq(&mut t, &fi, peer(7), &[], None),
+                AcquireResult::Reserved(_)
+            ));
+            assert!(matches!(
+                acq(&mut t, &fi, peer(8), &[p0], None),
+                AcquireResult::Helping(_)
+            ));
+            for c in 0..8 {
+                write_by(&mut t, 0, c, peer(7));
+            }
+            assert!(t.take_inflight(p0).unwrap().shared);
+            t.mark_shared_piece_hash_failed(p0);
+        }
+        assert!(matches!(
+            acq(&mut t, &fi, peer(1), &[], None),
+            AcquireResult::Reserved(_)
+        ));
+        assert_eq!(asked(&mut t, p0, 8, 1), 8);
+        for c in 0..3 {
+            write_by(&mut t, 0, c, peer(1));
+        }
+        advance(&mut t, Duration::from_secs(60));
+        let r = acq(&mut t, &fi, peer(2), &[], Some(Duration::from_secs(1)));
+        assert!(matches!(r, AcquireResult::Stolen { .. }), "{r:?}");
+        assert_eq!(t.get_inflight(p0).unwrap().written, 0);
+        assert_eq!(asked(&mut t, p0, 8, 2), 8, "refetch {refetch}");
+        // It is in flight, not queued.
+        let r = acq(&mut t, &fi, peer(3), &[], None);
+        assert!(matches!(r, AcquireResult::NoneAvailable), "{r:?}");
+        for c in 0..8 {
+            let r = write_by(&mut t, 0, c, peer(2));
+            assert_eq!(matches!(r, ChunkMarkingResult::Completed), c == 7);
+        }
+        let taken = t.take_inflight(p0).unwrap();
+        assert!(
+            !taken.shared && taken.contributors == [peer(2)],
+            "{taken:?}"
+        );
+    }
+}
+
+/// A shared piece keeps its chunks when it is stolen: nobody is blamed for it.
+#[test]
+fn rv5_a_stealer_of_a_shared_piece_keeps_its_chunks() {
+    let (mut t, fi) = tracker_n(1, 8);
+    let p0 = vp(&t, 0);
+    assert!(matches!(
+        acq(&mut t, &fi, peer(1), &[], None),
+        AcquireResult::Reserved(_)
+    ));
+    assert!(matches!(
+        acq(&mut t, &fi, peer(2), &[p0], None),
+        AcquireResult::Helping(_)
+    ));
+    for c in 0..3 {
+        write_by(&mut t, 0, c, peer(1));
+    }
+    advance(&mut t, Duration::from_secs(60));
+    let r = acq(&mut t, &fi, peer(3), &[], Some(Duration::from_secs(1)));
+    assert!(matches!(r, AcquireResult::Stolen { .. }), "{r:?}");
+    assert_eq!(asked(&mut t, p0, 8, 3), 5);
+}

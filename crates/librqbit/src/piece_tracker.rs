@@ -688,7 +688,12 @@ impl PieceTracker {
         info.set_owner(req.peer, mine, since);
         info.started = Instant::now();
         info.contributors.retain(|c| c.peer != req.peer);
-        if info.shared {
+        if !info.shared {
+            // The stealer alone is blamed if the hash fails, so it fetches every chunk itself.
+            info.written = 0;
+            self.chunks.mark_piece_broken_if_not_have(piece);
+            self.chunks.reserve_needed_piece(piece);
+        } else {
             // The old owner's requests are cancelled (on_steal); a late chunk is still accepted.
             info.remember(Contributor {
                 peer: old_peer,
