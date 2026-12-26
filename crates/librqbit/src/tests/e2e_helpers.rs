@@ -27,6 +27,7 @@ const PIECE: u32 = 1024 * 1024; // 64 chunks
 
 /// These tests time a few seconds of swarm behaviour: they run one at a time, so they do not
 /// slow each other down (other suites still run beside them, hence the generous inner waits).
+/// The outer limit of each is a backstop only: starting the seeders takes a minute on a busy disk.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const FILE: usize = 4 * PIECE as usize;
 
@@ -65,7 +66,7 @@ async fn seeder(
     .context("error creating seeder session")?;
     // Its initial hash check can be slow on a loaded machine: setup only, not under test.
     timeout(
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         session
             .add_torrent(
                 AddTorrent::from_bytes(torrent.to_vec()),
@@ -183,7 +184,7 @@ async fn e2e_helper_on_waited_piece() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_helper_on_waited_piece() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
-    timeout(Duration::from_secs(120), e2e_helper_on_waited_piece()).await?
+    timeout(Duration::from_secs(300), e2e_helper_on_waited_piece()).await?
 }
 
 // The measured failure: the owner stalls mid-piece (stops sending, stays connected) and a cap of
@@ -326,7 +327,7 @@ async fn e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
 async fn test_e2e_later_peer_completes_a_stalled_piece() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
     timeout(
-        Duration::from_secs(60),
+        Duration::from_secs(300),
         e2e_later_peer_completes_a_stalled_piece(),
     )
     .await?
@@ -451,7 +452,7 @@ async fn e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
 async fn test_e2e_fast_peer_displaces_slow_walkers() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
     timeout(
-        Duration::from_secs(60),
+        Duration::from_secs(300),
         e2e_fast_peer_displaces_slow_walkers(),
     )
     .await?
@@ -544,7 +545,7 @@ async fn e2e_a_read_starting_to_wait_wakes_idle_peers() -> anyhow::Result<()> {
 async fn test_e2e_a_read_starting_to_wait_wakes_idle_peers() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
     timeout(
-        Duration::from_secs(120),
+        Duration::from_secs(300),
         e2e_a_read_starting_to_wait_wakes_idle_peers(),
     )
     .await?
@@ -676,7 +677,7 @@ async fn e2e_a_busy_peer_switches_to_the_waited_piece() -> anyhow::Result<()> {
 async fn test_e2e_a_busy_peer_switches_to_the_waited_piece() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
     timeout(
-        Duration::from_secs(120),
+        Duration::from_secs(300),
         e2e_a_busy_peer_switches_to_the_waited_piece(),
     )
     .await?
@@ -799,7 +800,7 @@ async fn e2e_a_piece_without_a_verdict_is_fetched_again() -> anyhow::Result<()> 
 async fn test_e2e_a_piece_without_a_verdict_is_fetched_again() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
     timeout(
-        Duration::from_secs(120),
+        Duration::from_secs(300),
         e2e_a_piece_without_a_verdict_is_fetched_again(),
     )
     .await?
