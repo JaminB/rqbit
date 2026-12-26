@@ -112,9 +112,11 @@ impl Sim {
                             break;
                         }
                     };
+                    let helper = helping.then(|| t.helper_number(p0, h(i)));
                     for e in [false, true] {
                         for k in 0..self.cpp {
-                            let c = if helping { self.cpp - 1 - k } else { k };
+                            let c = walk_index(self.cpp as usize, k as usize, helper);
+                            let c = u32::try_from(c).unwrap();
                             if t.request_chunk(p0, c, h(i), e, self.waited) == WantChunk::Request {
                                 assert!(ours[i].insert(c), "asked twice while still out");
                                 out.requests += 1;
@@ -459,44 +461,6 @@ fn rv3_undelivered_asks_hold_a_slot() {
     assert!((1..=last).all(|w| info.is_contributor(peer(w))));
 }
 
-/// At the cap a peer three times faster takes the slowest helper's slot; an equal one, or one of
-/// unknown pace, does not.
-#[test]
-fn rv3_a_much_faster_peer_takes_a_slow_helpers_slot() {
-    let (mut t, fi) = tracker_n(1, 64);
-    let AcquireResult::Reserved(p0) = acq(&mut t, &fi, peer(1), &[], None) else {
-        panic!()
-    };
-    let last = 2 + u8::try_from(MAX_HELPERS).unwrap();
-    for w in 2..last {
-        assert!(matches!(
-            acq(&mut t, &fi, peer(w), &[p0], None),
-            AcquireResult::Helping(_)
-        ));
-        for c in 0..64 {
-            assert_eq!(t.wants_chunk(p0, c, peer(w), true), WantChunk::Request);
-        }
-        t.walk_ended(p0, peer(w));
-    }
-    // Two chunks each in 2 s, peer 4 in 3 s: 64 s and 96 s a piece.
-    advance(&mut t, Duration::from_secs(2));
-    for w in 2..last {
-        for c in [2 * u32::from(w), 2 * u32::from(w) + 1] {
-            let _ = write_by(&mut t, 0, c, peer(w));
-        }
-    }
-    let info = t.inflight.get_mut(&p0).unwrap();
-    info.contributors[2].pace_base.0 -= Duration::from_secs(1);
-    let secs = |s| Some(Duration::from_secs(s));
-    assert!(!t.may_help(p0, peer(last), true, None));
-    assert!(!t.may_help(p0, peer(last), true, secs(40)));
-    assert!(t.may_help(p0, peer(last), true, secs(20)));
-    t.join_help(p0, peer(last), secs(20));
-    let info = t.get_inflight(p0).unwrap();
-    assert_eq!(info.slots_held(), MAX_HELPERS);
-    assert!(info.contributors[2].displaced && info.is_contributor(peer(4)));
-}
-
 /// The owner's estimate counts, not only the time it was on the piece.
 #[test]
 fn rv3_the_owners_pace_counts_beyond_its_time_on_the_piece() {
@@ -591,3 +555,6 @@ fn rv93_in_flight_since_survives_promotion_and_steal() {
     assert!(info.started.elapsed() < Duration::from_secs(5));
     assert!(info.in_flight_since.elapsed() >= Duration::from_secs(20));
 }
+
+#[path = "piece_tracker_review4_tests.rs"]
+mod review4;

@@ -93,7 +93,9 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
-    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker, TakenPiece, WantChunk},
+    piece_tracker::{
+        AcquireRequest, AcquireResult, PieceTracker, TakenPiece, WantChunk, walk_index,
+    },
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -1483,9 +1485,6 @@ impl PeerHandler {
             .iter_waited_pieces(&self.state.lengths)
             .collect();
 
-        // Pieces to cancel our requests of, after releasing the peer lock.
-        let mut left: Vec<ValidPieceIndex> = Vec::new();
-
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
 
@@ -1503,15 +1502,6 @@ impl PeerHandler {
                     ..
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
-                let new_to: Vec<ValidPieceIndex> = waited
-                    .iter()
-                    .copied()
-                    .filter(|w| {
-                        pieces
-                            .get_inflight(*w)
-                            .is_some_and(|i| !i.is_contributor(self.addr))
-                    })
-                    .collect();
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
@@ -1540,12 +1530,6 @@ impl PeerHandler {
                     }
                     AcquireResult::Helping(piece) => {
                         debug!("helping with piece {}", piece);
-                        // As on a switch: what it was asked of its own pieces would come first.
-                        // Only when it first joins, so its own pieces are not cancelled each
-                        // time it is let in again.
-                        if new_to.contains(&piece) {
-                            left = pieces.leave_unwaited(self.addr, &waited);
-                        }
                         Ok(Some((piece, true)))
                     }
                     AcquireResult::NoneAvailable => Ok(None),
@@ -1558,8 +1542,6 @@ impl PeerHandler {
         if let Some((from_peer, piece)) = steal_info {
             self.state.peers.on_steal(from_peer, self.addr, piece);
         }
-
-        self.cancel_left(&left);
 
         result
     }
@@ -1748,19 +1730,14 @@ impl PeerHandler {
             }
         };
         // Outside the state lock (peers first, then state).
-        self.cancel_left(&left);
-        Ok(Some(to))
-    }
-
-    /// Cancel our requests of the pieces left for a waited one.
-    fn cancel_left(&self, left: &[ValidPieceIndex]) {
         self.state
             .peers
             .with_live_mut(self.addr, "cancel_on_switch", |live| {
                 for p in left {
-                    live.cancel_inflight_requests_for_piece(*p);
+                    live.cancel_inflight_requests_for_piece(p);
                 }
             });
+        Ok(Some(to))
     }
 
     // The job of this is to request chunks and also to keep peer alive.
@@ -1852,14 +1829,19 @@ impl PeerHandler {
                 }
             };
 
-            // The owner walks the chunks forward, a helper backward, so they meet once. Each
-            // chunk is asked for only if nobody asked yet (request_chunk). A piece that had
+            // Which way: see walk_index. Each chunk is asked for only if nobody asked yet (request_chunk). A piece that had
             // helpers gets a second pass (endgame) for chunks asked by others and still missing.
             let chunks: Vec<ChunkInfo> = self.state.lengths.iter_chunk_infos(next).collect();
+            let helper = if helping {
+                let g = self.state.lock_read("helper_number");
+                Some(g.get_pieces()?.helper_number(next, handle))
+            } else {
+                None
+            };
             'piece: for endgame in [false, true] {
                 let n = chunks.len();
                 for k in 0..n {
-                    let chunk = chunks[walk_index(n, k, helping)];
+                    let chunk = chunks[walk_index(n, k, helper)];
                     // A read waits on another piece this peer could help with: switch to it now
                     // (what was asked of this piece is still coming), and walk this one later.
                     if !helping && let Some(w) = self.switch_to_help(next)? {
@@ -2433,12 +2415,6 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     Some(client_name)
 }
 
-/// The k-th chunk to look at of a piece of `n` chunks: the owner walks forward, a helper backward,
-/// so they meet once.
-fn walk_index(n: usize, k: usize, helping: bool) -> usize {
-    if helping { n - 1 - k } else { k }
-}
-
 /// Run `f` (the hash check) under the piece's write lock: a helper that passed the in-flight check
 /// before the piece was taken may still be writing a chunk of it; wait for every such write.
 fn under_piece_write_lock<R>(lock: Option<&RwLock<()>>, f: impl FnOnce() -> R) -> R {
@@ -2463,15 +2439,20 @@ mod helper_seam_tests {
     use super::*;
 
     #[test]
-    fn owner_walks_forward_helper_backward() {
-        assert_eq!(
-            (0..4).map(|k| walk_index(4, k, false)).collect::<Vec<_>>(),
-            [0, 1, 2, 3]
-        );
-        assert_eq!(
-            (0..4).map(|k| walk_index(4, k, true)).collect::<Vec<_>>(),
-            [3, 2, 1, 0]
-        );
+    fn owner_walks_forward_helpers_backward_from_different_chunks() {
+        let walk = |n, helper| (0..n).map(|k| walk_index(n, k, helper)).collect::<Vec<_>>();
+        assert_eq!(walk(4, None), [0, 1, 2, 3]);
+        assert_eq!(walk(4, Some(0)), [3, 2, 1, 0]);
+        assert_eq!(walk(12, Some(1))[..3], [9, 8, 7]);
+        let first: HashSet<_> = (0..6).map(|h| walk(64, Some(h))[0]).collect();
+        assert_eq!(first.len(), 6);
+        for n in 1..20 {
+            for h in 0..20 {
+                let mut all = walk(n, Some(h));
+                all.sort_unstable();
+                assert_eq!(all, (0..n).collect::<Vec<_>>(), "n {n}, helper {h}");
+            }
+        }
     }
 
     #[test]

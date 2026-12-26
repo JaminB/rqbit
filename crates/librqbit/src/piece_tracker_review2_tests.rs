@@ -203,13 +203,6 @@ impl Model {
         }
         let who = Self::h(i);
         let avg = steal.then_some(Duration::from_nanos(1));
-        let new_to: Vec<_> = (waited.iter().copied())
-            .filter(|w| {
-                self.t
-                    .get_inflight(*w)
-                    .is_some_and(|i| !i.is_contributor(who))
-            })
-            .collect();
         let (piece, helping) = match acq(&mut self.t, &self.fi, who, waited, avg) {
             AcquireResult::Reserved(p) => (p, false),
             AcquireResult::Stolen { piece, from_peer } => {
@@ -220,14 +213,7 @@ impl Model {
                 }
                 (piece, false)
             }
-            AcquireResult::Helping(p) => {
-                if new_to.contains(&p) {
-                    for left in self.t.leave_unwaited(who, waited) {
-                        self.peers[i].queue.retain(|(pp, _)| *pp != left.get());
-                    }
-                }
-                (p, true)
-            }
+            AcquireResult::Helping(p) => (p, true),
             AcquireResult::NoneAvailable => return,
         };
         let n = self.cpp(piece);

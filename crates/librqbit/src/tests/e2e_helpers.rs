@@ -338,8 +338,17 @@ async fn wait(
     what: &'static str,
     f: &dyn Fn(&crate::InflightHolder) -> bool,
 ) -> anyhow::Result<()> {
+    wait_piece(handle, 0, what, f).await
+}
+
+async fn wait_piece(
+    handle: &crate::ManagedTorrent,
+    piece: u32,
+    what: &'static str,
+    f: &dyn Fn(&crate::InflightHolder) -> bool,
+) -> anyhow::Result<()> {
     timeout(Duration::from_secs(30), async {
-        while !handle.inflight_holder(0).is_some_and(|h| f(&h)) {
+        while !handle.inflight_holder(piece).is_some_and(|h| f(&h)) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -679,6 +688,125 @@ async fn test_e2e_a_busy_peer_switches_to_the_waited_piece() -> anyhow::Result<(
     timeout(
         Duration::from_secs(300),
         e2e_a_busy_peer_switches_to_the_waited_piece(),
+    )
+    .await?
+}
+
+// The owner sends a chunk a second and six peers stall after one chunk. Each chunk written wakes
+// them, but a silent peer keeps no slot: a fast peer that comes later finishes the piece.
+async fn e2e_silent_helpers_do_not_keep_a_late_peer_out() -> anyhow::Result<()> {
+    setup_test_logging();
+    let (files, bytes, orig) = torrent_of("test_e2e_lockout", 1).await?;
+    let meta = |stall: u8, delay: u8| TestPeerMetadata {
+        server_id: 0,
+        max_random_sleep_ms: 0,
+        stall_after_chunks: stall,
+        delay_per_chunk: delay,
+    };
+    let (_o, owner) = seeder(files.path(), &bytes, 16320, meta(0, 10)).await?;
+    let (mut keep, mut silent) = (vec![], vec![]);
+    for port in (16321u16..).take(MAX_HELPERS) {
+        let (s, a) = seeder(files.path(), &bytes, port, meta(1, 0)).await?;
+        keep.push(s);
+        silent.push(a);
+    }
+    let (_f, fast) = seeder(files.path(), &bytes, 16330, TestPeerMetadata::good()).await?;
+    let (_dir, _client, handle) =
+        small_client("test_e2e_lockout_client", &bytes, owner, None, None).await?;
+    let live = handle.live().context("not live")?;
+    let mut stream = handle.clone().stream(0).await?;
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; PIECE as usize];
+        stream.read_exact(&mut buf).await.map(|_| buf)
+    });
+    wait(&handle, "the owner delivers", &|h| h.owner_delivered >= 1).await?;
+    for a in silent {
+        live.add_peer_if_not_seen(a)?;
+    }
+    wait(&handle, "all are asked", &|h| h.helping == MAX_HELPERS).await?;
+    // Silent for longer than HELPER_IDLE, with the owner's chunks coming in between.
+    tokio::time::sleep(crate::piece_tracker::HELPER_IDLE + Duration::from_secs(2)).await;
+    assert!(!reader.is_finished());
+    let t0 = Instant::now();
+    live.add_peer_if_not_seen(fast)?;
+    let buf = timeout(Duration::from_secs(100), reader)
+        .await
+        .context("not read")???;
+    let took = t0.elapsed();
+    println!("LOCKOUT read {took:?} after the fast peer came");
+    assert!(buf[..] == orig[..], "data differs");
+    // The owner alone needs about another minute.
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_silent_helpers_do_not_keep_a_late_peer_out() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(300),
+        e2e_silent_helpers_do_not_keep_a_late_peer_out(),
+    )
+    .await?
+}
+
+// A peer that asked all of a piece of its own looks for more work and joins the waited piece: its
+// requests stay, so its own piece comes first and nothing is thrown away.
+async fn e2e_joining_a_waited_piece_keeps_the_peers_requests() -> anyhow::Result<()> {
+    setup_test_logging();
+    let (files, bytes, orig) = torrent_of("test_e2e_join", 3).await?;
+    let meta = |stall: u8, delay: u8| TestPeerMetadata {
+        server_id: 0,
+        max_random_sleep_ms: 0,
+        stall_after_chunks: stall,
+        delay_per_chunk: delay,
+    };
+    let (_a, stalled) = seeder(files.path(), &bytes, 16341, meta(2, 0)).await?;
+    let (_b, busy) = seeder(files.path(), &bytes, 16342, meta(0, 1)).await?;
+    let (_dir, _client, handle) =
+        small_client("test_e2e_join_client", &bytes, stalled, Some(64), None).await?;
+    let live = handle.live().context("not live")?;
+    wait(&handle, "the stalled peer holds piece 0", &|h| {
+        h.owner == stalled && h.owner_delivered == 2
+    })
+    .await?;
+    // (Its two free slots went to the last piece, which comes before the middle one.)
+    live.add_peer_if_not_seen(busy)?;
+    let own_piece = handle
+        .with_metadata(|m| m.lengths().validate_piece_index(1))?
+        .unwrap();
+    // The window holds the whole piece: once a chunk came, every one was asked, its walk is over
+    // and it looks for more work.
+    wait_piece(&handle, 1, "the busy peer delivers piece 1", &|h| {
+        h.owner == busy && h.owner_delivered >= 1
+    })
+    .await?;
+    let mut stream = handle.clone().stream(0).await?;
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; PIECE as usize];
+        stream.read_exact(&mut buf).await.map(|_| buf)
+    });
+    wait(&handle, "the busy peer joins piece 0", &|h| h.helping > 0).await?;
+    let out = live.outstanding_requests(own_piece);
+    let own = handle.inflight_holder(1).context("piece 1 not in flight")?;
+    println!("JOIN {out} requests out, {} delivered", own.owner_delivered);
+    assert!(
+        out + own.owner_delivered as usize >= 60,
+        "it lost requests by joining: {out} out, {own:?}"
+    );
+    let buf = timeout(Duration::from_secs(90), reader)
+        .await
+        .context("not read")???;
+    assert!(buf[..] == orig[..PIECE as usize], "data differs");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_joining_a_waited_piece_keeps_the_peers_requests() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(300),
+        e2e_joining_a_waited_piece_keeps_the_peers_requests(),
     )
     .await?
 }

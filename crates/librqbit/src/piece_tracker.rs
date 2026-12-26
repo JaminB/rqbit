@@ -26,10 +26,10 @@ use crate::{
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
 
-/// At most this many helpers WALK a piece a reader waits on at the same time (count against
-/// the cap), and so do helpers whose walk ended while the piece misses chunks they were asked: at
-/// most this many helpers and the owner have a missing chunk requested, so the endgame asks a
-/// chunk at most `1 + MAX_HELPERS` times (more only if askers went silent).
+/// At most this many helpers hold a slot on a piece a reader waits on: those that walk it, and
+/// those whose walk ended while it misses chunks they were asked. The cap bounds the holders, not
+/// the requests: a helper that lost its slot still has its requests out, so a chunk may be asked
+/// of more than `1 + MAX_HELPERS` peers.
 pub const MAX_HELPERS: usize = 6;
 
 /// About this many non-owner contributors are remembered per in-flight piece. Beyond it, the
@@ -37,13 +37,14 @@ pub const MAX_HELPERS: usize = 6;
 /// dropped as "not ours", and it would get no Cancel on completion.
 pub const MAX_CONTRIBUTORS: usize = 16;
 
-/// A helper of a waited piece that wrote none of its chunks for this long holds its slot
+/// A helper of a waited piece that delivered none of its chunks for this long holds its slot
 /// no more: a peer asking to help may take it. An owner idle this long has its asked chunks
 /// re-askable by walkers. Compared only when a peer asks (no timer).
 pub const HELPER_IDLE: Duration = Duration::from_secs(3);
 
 /// At the cap, a peer that downloads pieces this many times faster than a helper takes its slot
-/// (the ratio of the second steal step).
+/// (the ratio of the second steal step). Paces are measured over few chunks, so peers of the same
+/// speed can displace each other now and then.
 const FASTER: u32 = 3;
 
 /// A non-owner peer that helped (or helps) fetch an in-flight piece.
@@ -55,15 +56,15 @@ pub struct Contributor {
     /// The piece's written-chunk count when its last walk ended: it may walk again only once
     /// more chunks were written since (so a peer cannot loop on a piece that makes no progress).
     ended_at_written: u32,
-    /// When it last wrote a chunk of this piece first (its walk start if it wrote none since).
+    /// When it last delivered a chunk of this piece, or started a walk with none to deliver.
     pub last_chunk_at: Instant,
-    /// Chunks of this piece it wrote first.
+    /// Chunks of this piece it delivered, those another peer was faster with included.
     pub delivered: u32,
-    /// When it last wrote a chunk of this piece first, else when it first joined: whether it
+    /// When it last delivered a chunk of this piece, else when it first joined: whether it
     /// delivers ([`InflightPiece::delivers`]). Unlike `last_chunk_at` not reset by a new walk,
     /// so a stalled peer that walks again does not look delivering.
     delivered_at: Instant,
-    /// Since when, and from which `delivered`, the pace of its current walk is measured.
+    /// Since when, and from which `delivered`, its pace is measured.
     pace_base: (Instant, u32),
     /// When it first joined.
     joined: Instant,
@@ -78,6 +79,16 @@ struct Request {
     seq: u32,
     /// The chunk was written meanwhile (another peer was faster).
     written: bool,
+}
+
+/// The k-th chunk to look at of a piece of `n` chunks. The owner (None) walks forward, a helper
+/// backward, each from another part of the piece: peers ask and serve in this order, so helpers
+/// that all started at the end would bring the same chunks.
+pub fn walk_index(n: usize, k: usize, helper: Option<usize>) -> usize {
+    match helper {
+        None => k,
+        Some(h) => (2 * n - 1 - k - (h % MAX_HELPERS) * n / MAX_HELPERS) % n,
+    }
 }
 
 /// Time per chunk since `base` (None before 2 chunks).
@@ -101,12 +112,15 @@ impl Contributor {
         }
     }
 
-    /// Walk (again) from now: a fresh idle clock and pace.
-    fn start_walk(&mut self) {
+    /// Walk (again). A fresh idle clock and pace, unless it has chunks to deliver still (`busy`):
+    /// a silent peer that walks again each time the piece progresses stays silent.
+    fn start_walk(&mut self, busy: bool) {
         self.walking = true;
         self.displaced = false;
-        self.last_chunk_at = Instant::now();
-        self.pace_base = (Instant::now(), self.delivered);
+        if !busy {
+            self.last_chunk_at = Instant::now();
+            self.pace_base = (Instant::now(), self.delivered);
+        }
     }
 }
 
@@ -135,9 +149,9 @@ pub struct InflightPiece {
     next_seq: u32,
     /// Chunks of this piece written while it was in flight (only grows).
     written: u32,
-    /// When the owner last wrote a chunk of this piece first (when it got the piece if none).
+    /// When the owner last delivered a chunk of this piece (when it got the piece if none).
     pub owner_last_chunk_at: Instant,
-    /// Chunks of this piece the owner wrote first.
+    /// Chunks of this piece the owner delivered, those another peer was faster with included.
     pub owner_delivered: u32,
     /// Since when, and from which `owner_delivered`, the current owner's pace is measured.
     owner_pace_base: (Instant, u32),
@@ -346,7 +360,7 @@ impl InflightPiece {
         }
     }
 
-    /// The helper with a slot that wrote nothing of this piece for the longest, if past
+    /// The helper with a slot that delivered nothing of this piece for the longest, if past
     /// [`HELPER_IDLE`].
     fn idlest_helper(&self) -> Option<usize> {
         self.contributors
@@ -531,13 +545,15 @@ impl PieceTracker {
         });
         if let Some(piece) = again {
             self.rewalk.remove(&piece);
-            if let Some(i) = self.inflight.get_mut(&piece)
-                && let Some(c) = i
+            if let Some(i) = self.inflight.get_mut(&piece) {
+                let busy = i.undelivered(req.peer);
+                if let Some(c) = i
                     .contributors
                     .iter_mut()
                     .find(|c| c.peer == req.peer && !c.walking)
-            {
-                c.start_walk();
+                {
+                    c.start_walk(busy);
+                }
             }
             return AcquireResult::Helping(piece);
         }
@@ -565,7 +581,7 @@ impl PieceTracker {
                 if i.peer == req.peer {
                     i.owner_last_chunk_at = Instant::now();
                 } else if let Some(c) = i.contributors.iter_mut().find(|c| c.peer == req.peer) {
-                    c.start_walk();
+                    c.start_walk(false);
                 }
             }
             return AcquireResult::Helping(piece);
@@ -896,7 +912,7 @@ impl PieceTracker {
     }
 
     /// `asker` delivers, but at its pace so far reaches `chunk` only after [`PACE_HORIZON`]: its
-    /// chunks come in the order it asked them.
+    /// chunks come in the order it asked them, those written by others meanwhile included.
     fn too_late(&self, info: &InflightPiece, asker: PeerHandle, chunk: u32) -> bool {
         let (Some(pace), Some(requests)) = (info.pace_of(asker), info.requests.get(&asker)) else {
             return false;
@@ -904,10 +920,7 @@ impl PieceTracker {
         let Some(this) = requests.get(&chunk) else {
             return false;
         };
-        let before = requests
-            .values()
-            .filter(|r| !r.written && r.seq < this.seq)
-            .count();
+        let before = requests.values().filter(|r| r.seq < this.seq).count();
         pace * u32::try_from(before).unwrap_or(u32::MAX) >= PACE_HORIZON
     }
 
@@ -924,6 +937,14 @@ impl PieceTracker {
                     Some(a) => a != peer && (!info.delivers(a) || self.too_late(info, a, i)),
                 }
         })
+    }
+
+    /// Which helper of the piece `peer` is, for [`walk_index`].
+    pub fn helper_number(&self, piece: ValidPieceIndex, peer: PeerHandle) -> usize {
+        self.inflight
+            .get(&piece)
+            .and_then(|i| i.contributors.iter().position(|c| c.peer == peer))
+            .unwrap_or(0)
     }
 
     /// Make `peer` a walking helper of `piece` (checked with [`Self::may_help`]). At the cap the
@@ -948,9 +969,10 @@ impl PieceTracker {
             let gone = gone.peer;
             info.forget_asked_by(gone);
         }
+        let busy = info.undelivered(peer);
         match info.contributors.iter().position(|c| c.peer == peer) {
             Some(i) => {
-                info.contributors[i].start_walk();
+                info.contributors[i].start_walk(busy);
             }
             None => info.remember(Contributor::walker(peer)),
         }
@@ -1116,10 +1138,7 @@ impl PieceTracker {
             && let Some(info) = self.inflight.get_mut(&p)
         {
             info.on_chunk(chunk, peer, first);
-            if !first {
-                return r;
-            }
-            info.written += 1;
+            info.written += u32::from(first);
             if info.peer == peer {
                 info.owner_last_chunk_at = Instant::now();
                 info.owner_delivered += 1;
