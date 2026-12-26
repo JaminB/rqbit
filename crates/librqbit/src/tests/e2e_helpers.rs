@@ -1081,6 +1081,134 @@ async fn test_e2e_a_chunk_written_after_a_reselect_does_not_count() -> anyhow::R
     .await?
 }
 
+// Two readers. A peer that switches to the piece one waits on keeps its requests of its own piece
+// that the other waits on, and drops only those nobody waits on.
+async fn e2e_a_switch_keeps_what_another_reader_waits_on() -> anyhow::Result<()> {
+    use tokio::io::AsyncSeekExt;
+    setup_test_logging();
+    let (files, bytes, orig) = torrent_of("test_e2e_two", 4).await?;
+    let (_a, stalled) = seeder(files.path(), &bytes, 16355, meta(2, 0)).await?;
+    let (_b, busy) = seeder(files.path(), &bytes, 16356, meta(0, 1)).await?;
+    let (_dir, _client, handle) =
+        small_client("test_e2e_two_client", &bytes, stalled, Some(64), None).await?;
+    let live = handle.live().context("not live")?;
+    wait(&handle, "the stalled peer holds piece 0", &|h| {
+        h.owner == stalled && h.owner_delivered == 2
+    })
+    .await?;
+    // (Its two free slots went to piece 3: the last piece comes second.)
+    live.add_peer_if_not_seen(busy)?;
+    // It asked all of piece 1 and is walking piece 2.
+    wait_piece(&handle, 2, "the busy peer walks piece 2", &|h| {
+        h.owner == busy
+    })
+    .await?;
+    let mut readers = vec![];
+    for piece in [1u32, 0] {
+        let mut stream = handle.clone().stream(0).await?;
+        let from = u64::from(piece) * u64::from(PIECE);
+        stream.seek(std::io::SeekFrom::Start(from)).await?;
+        readers.push((
+            usize::try_from(from).unwrap(),
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; PIECE as usize];
+                stream.read_exact(&mut buf).await.map(|_| buf)
+            }),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    wait(&handle, "the busy peer helps with piece 0", &|h| {
+        h.helping > 0
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let p1 = handle
+        .with_metadata(|m| m.lengths().validate_piece_index(1))?
+        .unwrap();
+    let out = live.outstanding_requests(p1);
+    let own = handle.inflight_holder(1).context("piece 1 not in flight")?;
+    println!("TWO {out} requests out, {} delivered", own.owner_delivered);
+    assert!(
+        out + own.owner_delivered as usize >= 60,
+        "it lost requests another reader waits on: {out} out, {own:?}"
+    );
+    for (from, r) in readers {
+        let buf = timeout(Duration::from_secs(90), r)
+            .await
+            .context("not read")???;
+        assert!(buf[..] == orig[from..from + PIECE as usize], "data differs");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_a_switch_keeps_what_another_reader_waits_on() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(300),
+        e2e_a_switch_keeps_what_another_reader_waits_on(),
+    )
+    .await?
+}
+
+// The owner stalls and two helpers join. The first asks from the end, one chunk a second; the
+// second starts elsewhere instead of repeating what the first brings next.
+async fn e2e_helpers_start_at_different_places() -> anyhow::Result<()> {
+    setup_test_logging();
+    let (files, bytes, _) = torrent_of("test_e2e_places", 1).await?;
+    let (_o, owner) = seeder(files.path(), &bytes, 16357, meta(1, 0)).await?;
+    let (_a, first) = seeder(files.path(), &bytes, 16358, meta(0, 10)).await?;
+    let (_b, second) = seeder(files.path(), &bytes, 16359, meta(0, 1)).await?;
+    let (_dir, _client, handle) =
+        small_client("test_e2e_places_client", &bytes, owner, None, None).await?;
+    let live = handle.live().context("not live")?;
+    let mut stream = handle.clone().stream(0).await?;
+    let _reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; PIECE as usize];
+        stream.read_exact(&mut buf).await.map(|_| buf)
+    });
+    wait(&handle, "the owner is idle", &|h| {
+        h.owner_delivered == 1 && h.owner_idle > crate::piece_tracker::HELPER_IDLE
+    })
+    .await?;
+    let p0 = handle
+        .with_metadata(|m| m.lengths().validate_piece_index(0))?
+        .unwrap();
+    let got = |c: u32| {
+        live.lock_read("test")
+            .get_pieces()
+            .is_ok_and(|p| p.chunks().is_chunk_downloaded(p0, c))
+    };
+    let start = |h| u32::try_from(crate::piece_tracker::walk_index(64, 0, Some(h))).unwrap();
+    let (at_first, at_second) = (start(0), start(1));
+    let until = async |c: u32| {
+        timeout(Duration::from_secs(30), async {
+            while !got(c) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("chunk {c} never came"))
+    };
+    live.add_peer_if_not_seen(first)?;
+    until(at_first - 1).await?;
+    live.add_peer_if_not_seen(second)?;
+    until(at_second).await?;
+    // From the first one's place it would have passed here on the way.
+    assert!(!got(at_second + 3), "the second helper repeats the first");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_helpers_start_at_different_places() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(300),
+        e2e_helpers_start_at_different_places(),
+    )
+    .await?
+}
+
 /// Measurement (ignored): seeders of given pace, one sequential reader of the whole file.
 /// RV2_DELAYS: 100 ms a chunk for each seeder ("1,1,1,2,2,3,3"); RV2_WINDOW; RV2_MIB.
 #[tokio::test(flavor = "multi_thread")]

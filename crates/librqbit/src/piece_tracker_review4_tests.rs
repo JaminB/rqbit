@@ -46,7 +46,11 @@ struct Ps {
     tot: u64,
     cnt: u64,
     ours: BTreeSet<Ck>,
-    remote: VecDeque<(Ck, u64)>,
+    /// (chunk, when it reaches the peer, number)
+    remote: VecDeque<(Ck, u64, u64)>,
+    asks: u64,
+    /// Cancels on their way: (piece, when it reaches the peer, for asks numbered below)
+    cancels: Vec<(u32, u64, u64)>,
     sending: Option<(Ck, u64)>,
     sent: u32,
     st: St,
@@ -91,7 +95,7 @@ impl S4 {
             peers,
             pieces,
             cpp,
-            window: 128,
+            window: 32, // what Mote asks for
             help: true,
             reader: true,
             hop_ms: 0,
@@ -119,6 +123,8 @@ impl S4 {
                 cnt: u64::from(c.known),
                 ours: Default::default(),
                 remote: Default::default(),
+                asks: 0,
+                cancels: vec![],
                 sending: None,
                 sent: 0,
                 st: St::Poll(c.join + if c.join > 0 { rng.below(300) } else { 0 }),
@@ -130,10 +136,13 @@ impl S4 {
         let mut pos: Option<u32> = self.reader.then_some(0);
         let mut since = 0u64;
         let mut last_hop = 0u64;
-        fn cancel(p: &mut Ps, piece: ValidPieceIndex, o: &mut R4) {
+        // Our window is free at once, the peer stops only when the Cancel reaches it.
+        fn cancel(p: &mut Ps, piece: ValidPieceIndex, now: u64, o: &mut R4) {
             let b = p.ours.len();
             p.ours.retain(|(x, _)| *x != piece.get());
-            p.remote.retain(|((x, _), _)| *x != piece.get());
+            if p.ours.len() < b {
+                p.cancels.push((piece.get(), now + p.c.rtt, p.asks));
+            }
             o.cancels += (b - p.ours.len()) as u64;
         }
         while now < self.limit {
@@ -174,7 +183,7 @@ impl S4 {
                                 let taken = t.take_inflight(p).unwrap();
                                 for who in &taken.contributors {
                                     let j = (0..n).find(|&j| h(j) == *who).unwrap();
-                                    cancel(&mut ps[j], p, &mut o);
+                                    cancel(&mut ps[j], p, now, &mut o);
                                 }
                                 let credit = if taken.shared {
                                     taken.owner_piece_time
@@ -217,13 +226,18 @@ impl S4 {
                         }
                     }
                 }
+                let q = &mut ps[i];
+                for &(p, _, below) in q.cancels.iter().filter(|x| x.1 <= now) {
+                    q.remote.retain(|((x, _), _, n)| *x != p || *n >= below);
+                }
+                q.cancels.retain(|x| x.1 > now);
                 let live = ps[i].sent < ps[i].c.stall_after
                     && (ps[i].c.burst == 0 || (now / ps[i].c.burst).is_multiple_of(2));
                 if live
                     && ps[i].sending.is_none()
-                    && ps[i].remote.front().is_some_and(|(_, r)| *r <= now)
+                    && ps[i].remote.front().is_some_and(|(_, r, _)| *r <= now)
                 {
-                    let (c, _) = ps[i].remote.pop_front().unwrap();
+                    let (c, _, _) = ps[i].remote.pop_front().unwrap();
                     ps[i].sending = Some((c, now + ps[i].c.chunk_ms));
                 }
                 // requester
@@ -261,7 +275,7 @@ impl S4 {
                                     AcquireResult::Reserved(p) => (p, false),
                                     AcquireResult::Stolen { piece, from_peer } => {
                                         let j = (0..n).find(|&j| h(j) == from_peer).unwrap();
-                                        cancel(&mut ps[j], piece, &mut o);
+                                        cancel(&mut ps[j], piece, now, &mut o);
                                         o.steals += 1;
                                         (piece, false)
                                     }
@@ -317,7 +331,7 @@ impl S4 {
                                         o.switches += 1;
                                         o.displaced += disp(&t).saturating_sub(d0) as u64;
                                         for l in t.leave_unwaited(who, &w2) {
-                                            cancel(&mut ps[i], l, &mut o);
+                                            cancel(&mut ps[i], l, now, &mut o);
                                         }
                                         ps[i].sw = Some(x);
                                         t.walk_ended(p, who);
@@ -359,7 +373,9 @@ impl S4 {
                                     if ps[i].ours.insert((p.get(), c)) {
                                         o.requests += 1;
                                         let r = now + ps[i].c.rtt;
-                                        ps[i].remote.push_back(((p.get(), c), r));
+                                        let n = ps[i].asks;
+                                        ps[i].remote.push_back(((p.get(), c), r, n));
+                                        ps[i].asks += 1;
                                     }
                                 }
                                 WantChunk::Skip => {}
@@ -672,6 +688,13 @@ fn rv4_equal_helpers_bring_different_chunks() {
     assert!(o.all_ms.is_some_and(|d| d < alone / 4), "{o:?}");
 }
 
+/// Median of five runs: map order and a loaded machine change a run.
+fn median(f: impl Fn() -> u64) -> u64 {
+    let mut v: Vec<_> = (0..5).map(|_| f()).collect();
+    v.sort_unstable();
+    v[2]
+}
+
 /// The fast peer's reader does better with helpers than without on a swarm busy with own pieces.
 #[test]
 fn rv4_helping_does_not_slow_a_busy_swarm() {
@@ -682,11 +705,23 @@ fn rv4_helping_does_not_slow_a_busy_swarm() {
         })
         .collect();
     let mut s = S4::new(v, 24, 64);
-    let with = s.run();
+    let with = median(|| s.run().all_ms.unwrap());
     s.help = false;
-    let without = s.run();
-    let (a, b) = (with.all_ms.unwrap(), without.all_ms.unwrap());
-    assert!(a <= b + b / 10, "{with:?}\n{without:?}");
+    let without = median(|| s.run().all_ms.unwrap());
+    assert!(with <= without + without / 10, "{with} ms, {without} ms");
+}
+
+/// The reader's longest wait for a piece is no longer than without helpers.
+#[test]
+fn rv5_helping_makes_no_wait_longer() {
+    for (cpp, pieces) in [(16, 60), (64, 24)] {
+        let v = (0..7).map(|i| pc(50 * (1 + i % 4))).collect();
+        let mut s = S4::new(v, pieces, cpp);
+        let with = median(|| s.run().max_wait);
+        s.help = false;
+        let without = median(|| s.run().max_wait);
+        assert!(with <= without + without / 10, "{with} ms, {without} ms");
+    }
 }
 
 /// The owner and a full set of helpers on piece 0 of `cpp` chunks; every helper asked every chunk.
