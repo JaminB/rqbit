@@ -811,15 +811,20 @@ async fn test_e2e_joining_a_waited_piece_keeps_the_peers_requests() -> anyhow::R
     .await?
 }
 
-/// Filesystem storage whose next read fails once armed.
+/// Filesystem storage whose next read fails once armed, and that holds one write back until told.
 #[derive(Clone, Default)]
 struct FailingRead {
     armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held_write: HeldWrite,
+    /// Writes done.
+    written: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
+
+type HeldWrite = std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>;
 
 struct FailingReadStorage<U> {
     u: U,
-    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    c: FailingRead,
 }
 
 impl crate::storage::StorageFactory for FailingRead {
@@ -833,7 +838,7 @@ impl crate::storage::StorageFactory for FailingRead {
         Ok(FailingReadStorage {
             u: crate::storage::filesystem::FilesystemStorageFactory::default()
                 .create(shared, metadata)?,
-            armed: self.armed.clone(),
+            c: self.clone(),
         })
     }
 
@@ -852,13 +857,23 @@ impl<U: crate::storage::TorrentStorage> crate::storage::TorrentStorage for Faili
         self.u.init(shared, metadata)
     }
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if self
+            .c
+            .armed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
             anyhow::bail!("injected read failure");
         }
         self.u.pread_exact(file_id, offset, buf)
     }
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
-        self.u.pwrite_all(file_id, offset, buf)
+        let held = self.c.held_write.lock().unwrap().take();
+        if let Some(rx) = held {
+            let _ = rx.recv();
+        }
+        let r = self.u.pwrite_all(file_id, offset, buf);
+        (self.c.written).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        r
     }
     fn remove_file(&self, file_id: usize, filename: &std::path::Path) -> anyhow::Result<()> {
         self.u.remove_file(file_id, filename)
@@ -872,7 +887,7 @@ impl<U: crate::storage::TorrentStorage> crate::storage::TorrentStorage for Faili
     fn take(&self) -> anyhow::Result<Box<dyn crate::storage::TorrentStorage>> {
         Ok(Box::new(FailingReadStorage {
             u: self.u.take()?,
-            armed: self.armed.clone(),
+            c: self.c.clone(),
         }))
     }
 }
@@ -992,6 +1007,76 @@ async fn test_e2e_a_stealer_is_not_blamed_for_the_old_owner() -> anyhow::Result<
     timeout(
         Duration::from_secs(300),
         e2e_a_stealer_is_not_blamed_for_the_old_owner(),
+    )
+    .await?
+}
+
+// The file is deselected and selected again while a chunk is being written, and another peer gets
+// the piece: the chunk does not count for it, or that peer would be blamed for it.
+async fn e2e_a_chunk_written_after_a_reselect_does_not_count() -> anyhow::Result<()> {
+    use crate::storage::StorageFactoryExt;
+    use std::{collections::HashSet, sync::atomic::Ordering::SeqCst};
+    setup_test_logging();
+    let (files, bytes, _) = torrent_of("test_e2e_reselect", 1).await?;
+    let (_a, old) = seeder(files.path(), &bytes, 16353, meta(0, 1)).await?;
+    // 2 s a chunk: it has brought none when we look.
+    let (_b, new) = seeder(files.path(), &bytes, 16354, meta(0, 20)).await?;
+    let storage = FailingRead::default();
+    // The window keeps the old owner from asking for the piece again itself.
+    let (_dir, _client, handle) = small_client(
+        "test_e2e_reselect_client",
+        &bytes,
+        old,
+        Some(8),
+        Some(storage.clone().boxed()),
+    )
+    .await?;
+    let live = handle.live().context("not live")?;
+    wait(&handle, "the old owner delivers", &|h| {
+        h.owner_delivered >= 4
+    })
+    .await?;
+    let (release, rx) = std::sync::mpsc::channel();
+    *storage.held_write.lock().unwrap() = Some(rx);
+    timeout(Duration::from_secs(30), async {
+        while storage.held_write.lock().unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("no write to hold")?;
+    let writes = storage.written.load(SeqCst);
+    handle.update_only_files(&HashSet::new())?;
+    handle.update_only_files(&HashSet::from([0]))?;
+    live.add_peer_if_not_seen(new)?;
+    wait(&handle, "the new peer owns it", &|h| h.owner == new).await?;
+    release.send(())?;
+    timeout(Duration::from_secs(30), async {
+        while storage.written.load(SeqCst) == writes {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("not written")?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let p0 = handle
+        .with_metadata(|m| m.lengths().validate_piece_index(0))?
+        .unwrap();
+    let g = live.lock_read("test");
+    let chunks = g.get_pieces()?.chunks();
+    let marked: Vec<_> = (0..64)
+        .filter(|&c| chunks.is_chunk_downloaded(p0, c))
+        .collect();
+    assert!(marked.is_empty(), "counted for the new owner: {marked:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_a_chunk_written_after_a_reselect_does_not_count() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    timeout(
+        Duration::from_secs(300),
+        e2e_a_chunk_written_after_a_reselect_does_not_count(),
     )
     .await?
 }

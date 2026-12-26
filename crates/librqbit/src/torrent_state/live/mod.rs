@@ -2146,6 +2146,12 @@ impl PeerHandler {
 
             let full_piece_download_time = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
+                // The piece lock keeps it from being stolen, not from being reserved again if its
+                // file was deselected and selected meanwhile: then the new owner is to blame for
+                // every chunk, and this one is not its.
+                if !ours(&g)? {
+                    return Ok(());
+                }
                 let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece, addr);
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
