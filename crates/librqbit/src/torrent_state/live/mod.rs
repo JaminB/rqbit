@@ -1728,18 +1728,19 @@ impl PeerHandler {
             return Ok(None);
         }
         let has_it = |w: ValidPieceIndex| has.contains(&w);
+        let avg = self.counters.average_piece_download_time();
         if !self
             .state
             .lock_read("could_help")
             .get_pieces()?
-            .could_help(&waited, self.addr, has_it, current)
+            .could_help(&waited, self.addr, has_it, current, avg)
         {
             return Ok(None);
         }
         let (to, left) = {
             let mut g = self.state.lock_write("switch_to_help");
             let pieces = g.get_pieces_mut()?;
-            match pieces.switch_to_help(&waited, self.addr, has_it, current) {
+            match pieces.switch_to_help(&waited, self.addr, has_it, current, avg) {
                 Some(w) => (w, pieces.leave_unwaited(self.addr, &waited)),
                 None => return Ok(None),
             }

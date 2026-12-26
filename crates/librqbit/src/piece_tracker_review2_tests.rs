@@ -234,7 +234,7 @@ impl Model {
                 let c = if helping { n - 1 - k } else { k };
                 if !helping {
                     let w: Vec<_> = waited.iter().copied().filter(|w| *w != piece).collect();
-                    if let Some(_w) = self.t.switch_to_help(&w, who, |_| true, piece) {
+                    if let Some(_w) = self.t.switch_to_help(&w, who, |_| true, piece, None) {
                         // Its unserved requests of its own unwaited pieces are cancelled.
                         for left in self.t.leave_unwaited(who, &w) {
                             self.peers[i].queue.retain(|(pp, _)| *pp != left.get());
@@ -628,7 +628,7 @@ fn sf2_switching_leaves_the_own_unwaited_pieces() {
         panic!()
     };
     let _ = write_by(&mut t, own[0].get(), 0, me);
-    assert_eq!(t.switch_to_help(&[w], me, |_| true, own[1]), Some(w));
+    assert_eq!(t.switch_to_help(&[w], me, |_| true, own[1], None), Some(w));
     let mut left = t.leave_unwaited(me, &[w]);
     left.sort_unstable_by_key(|p| p.get());
     assert_eq!(left, own);
@@ -678,7 +678,7 @@ fn sf3_a_slow_helper_lets_a_finished_walker_back_in() {
     let _ = write_by(&mut t, 0, 14, h);
     t.walk_ended(p0, g);
     // Fast so far: its chunks are near.
-    assert!(!t.may_help(p0, g, true));
+    assert!(!t.may_help(p0, g, true, None));
     // Two chunks in 2 s: chunk 1 is twelve chunks (12 s) behind.
     let c = t.inflight.get_mut(&p0).unwrap();
     c.contributors
@@ -686,7 +686,7 @@ fn sf3_a_slow_helper_lets_a_finished_walker_back_in() {
         .find(|c| c.peer == h)
         .unwrap()
         .pace_base = (Instant::now() - Duration::from_secs(2), 0);
-    assert!(t.may_help(p0, g, true));
+    assert!(t.may_help(p0, g, true, None));
     // It serves them backward, as it asked them: 13 is next, 1 is last.
     let info = t.get_inflight(p0).unwrap();
     assert!(!t.too_late(info, h, 13));
@@ -699,7 +699,7 @@ fn sf3_a_slow_helper_lets_a_finished_walker_back_in() {
     for c in &mut t.inflight.get_mut(&p0).unwrap().contributors {
         c.ended_at_written = w;
     }
-    assert!(!t.may_help(p0, g, true));
+    assert!(!t.may_help(p0, g, true, None));
 }
 
 /// A piece that failed its hash with several writers is single-source until it completes, no
@@ -716,7 +716,7 @@ fn sf4_no_share_ends_when_the_piece_completes() {
     let AcquireResult::Reserved(p0) = acq(&mut t, &fi, o, &[], None) else {
         panic!()
     };
-    assert!(!t.may_help(p0, h, true));
+    assert!(!t.may_help(p0, h, true, None));
     let _ = t.take_inflight(p0);
     t.mark_piece_hash_failed(p0);
     assert!(

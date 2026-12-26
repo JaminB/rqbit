@@ -40,6 +40,10 @@ pub const MAX_CONTRIBUTORS: usize = 16;
 /// re-askable by walkers. Compared only when a peer asks (no timer).
 pub const HELPER_IDLE: Duration = Duration::from_secs(3);
 
+/// At the cap, a peer that downloads pieces this many times faster than a helper takes its slot
+/// (the ratio of the second steal step).
+const FASTER: u32 = 3;
+
 /// A non-owner peer that helped (or helps) fetch an in-flight piece.
 #[derive(Debug, Clone)]
 pub struct Contributor {
@@ -108,7 +112,11 @@ impl Contributor {
 #[derive(Debug, Clone)]
 pub struct InflightPiece {
     pub peer: PeerHandle,
+    /// When the piece was reserved or last stolen (a steal looks at it). A helper promoted because
+    /// the owner died takes it over as it is.
     pub started: Instant,
+    /// When the piece was reserved: survives steals and promotions.
+    pub in_flight_since: Instant,
     /// Non-owner peers that helped fetch the piece's missing chunks while a reader waited on it,
     /// in join order (see [`MAX_CONTRIBUTORS`] and [`MAX_HELPERS`]). Their late chunks are
     /// accepted, they get Cancel on completion.
@@ -144,6 +152,7 @@ impl InflightPiece {
         Self {
             peer,
             started: Instant::now(),
+            in_flight_since: Instant::now(),
             contributors: Vec::new(),
             shared: false,
             asked: Vec::new(),
@@ -204,6 +213,7 @@ impl InflightPiece {
     }
 
     /// Helpers walking the piece right now.
+    #[cfg(test)]
     pub fn walking(&self) -> usize {
         self.contributors.iter().filter(|c| c.walking).count()
     }
@@ -227,6 +237,14 @@ impl InflightPiece {
         self.requests
             .get(&peer)
             .is_some_and(|r| r.values().any(|r| !r.written))
+    }
+
+    /// Non-owner peers asked for chunks the piece still misses.
+    pub fn helping(&self) -> usize {
+        self.contributors
+            .iter()
+            .filter(|c| self.undelivered(c.peer))
+            .count()
     }
 
     fn has_request(&self, peer: PeerHandle, chunk: u32) -> bool {
@@ -336,12 +354,29 @@ impl InflightPiece {
             .min_by_key(|(_, c)| c.last_chunk_at)
             .map(|(i, _)| i)
     }
+
+    /// The helper that gives its slot up to a peer with this mean piece time: the idlest, else
+    /// the slowest that would take [`FASTER`] times as long for a piece of `chunks`. Without it a
+    /// few slow helpers, asked every missing chunk, would keep fast peers out to the end.
+    fn displaceable(&self, avg: Option<Duration>, chunks: u32) -> Option<usize> {
+        self.idlest_helper().or_else(|| {
+            let least = avg? * FASTER;
+            self.contributors
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| self.holds_slot(c))
+                .filter_map(|(i, c)| Some((i, pace(c.pace_base, c.delivered)? * chunks)))
+                .filter(|(_, t)| *t >= least)
+                .max_by_key(|(_, t)| *t)
+                .map(|(i, _)| i)
+        })
+    }
 }
 
 /// What [`PieceTracker::take_inflight`] hands back for a piece whose chunks are all in.
 #[derive(Debug, Clone)]
 pub struct TakenPiece {
-    /// Time since the current owner got the piece.
+    /// Time since the piece was reserved or last stolen.
     pub elapsed: Duration,
     /// Owner and helpers at completion (the completer among them).
     /// The owner is the first.
@@ -507,13 +542,15 @@ impl PieceTracker {
 
         // 0b. Help with a piece a reader waits on that another peer holds. Only helpers that walk
         // it or were asked chunks it misses count against the cap (not the owner). A slot is
-        // held by delivery: at the cap, the helper idle longest (past HELPER_IDLE) is displaced;
+        // held by delivery: at the cap, the helper idle longest (past HELPER_IDLE), else one much
+        // slower than the peer asking, is displaced;
         // its requests become re-askable, its walk stops at its next chunk, its late chunks are
         // still written. A peer whose walk on it ended (or was displaced) walks it again only
         // once more of its chunks were written since (re-entry needs progress: no spin).
         for &piece in req.waited_pieces {
-            if self.may_help(piece, req.peer, (req.peer_has_piece)(piece)) {
-                self.join_help(piece, req.peer);
+            let has = (req.peer_has_piece)(piece);
+            if self.may_help(piece, req.peer, has, req.peer_avg_time) {
+                self.join_help(piece, req.peer, req.peer_avg_time);
                 return AcquireResult::Helping(piece);
             }
         }
@@ -778,8 +815,9 @@ impl PieceTracker {
         peer: PeerHandle,
         has: impl Fn(ValidPieceIndex) -> bool,
         current: ValidPieceIndex,
+        avg: Option<Duration>,
     ) -> bool {
-        !waited.contains(&current) && waited.iter().any(|&w| self.may_help(w, peer, has(w)))
+        !waited.contains(&current) && waited.iter().any(|&w| self.may_help(w, peer, has(w), avg))
     }
 
     /// Join a waited piece as a walking helper, leaving `current` to be walked again later.
@@ -789,6 +827,7 @@ impl PieceTracker {
         peer: PeerHandle,
         has: impl Fn(ValidPieceIndex) -> bool,
         current: ValidPieceIndex,
+        avg: Option<Duration>,
     ) -> Option<ValidPieceIndex> {
         if waited.contains(&current) {
             return None;
@@ -796,8 +835,8 @@ impl PieceTracker {
         let w = waited
             .iter()
             .copied()
-            .find(|&w| self.may_help(w, peer, has(w)))?;
-        self.join_help(w, peer);
+            .find(|&w| self.may_help(w, peer, has(w), avg))?;
+        self.join_help(w, peer, avg);
         // Its own piece: the rest of its chunks are asked by it once its walk on `w` ends.
         self.rewalk.insert(current);
         Some(w)
@@ -823,8 +862,15 @@ impl PieceTracker {
     }
 
     /// Step 0b for one waited piece: `peer` may walk it as a helper now (under the cap, or by
-    /// displacing a walker idle past HELPER_IDLE; a peer whose walk ended only after progress).
-    fn may_help(&self, piece: ValidPieceIndex, peer: PeerHandle, has: bool) -> bool {
+    /// displacing a helper, see [`InflightPiece::displaceable`]; a peer whose walk ended only
+    /// after progress). `avg`: its mean piece time.
+    fn may_help(
+        &self,
+        piece: ValidPieceIndex,
+        peer: PeerHandle,
+        has: bool,
+        avg: Option<Duration>,
+    ) -> bool {
         if !has || self.chunks.is_piece_have(piece) || self.no_share.contains(&piece) {
             return false;
         }
@@ -843,7 +889,8 @@ impl PieceTracker {
         {
             return false;
         }
-        info.slot_for(peer) || info.idlest_helper().is_some()
+        let chunks = self.chunks.get_lengths().chunks_per_piece(piece);
+        info.slot_for(peer) || info.displaceable(avg, chunks).is_some()
     }
 
     /// `asker` delivers, but at its pace so far reaches `chunk` only after [`PACE_HORIZON`]: its
@@ -878,8 +925,9 @@ impl PieceTracker {
     }
 
     /// Make `peer` a walking helper of `piece` (checked with [`Self::may_help`]). At the cap the
-    /// helper idle longest is displaced: its asks are re-askable, its late chunks still written.
-    fn join_help(&mut self, piece: ValidPieceIndex, peer: PeerHandle) {
+    /// idlest or a much slower helper is displaced: its asks are re-askable, its late chunks still written.
+    fn join_help(&mut self, piece: ValidPieceIndex, peer: PeerHandle, avg: Option<Duration>) {
+        let chunks = self.chunks.get_lengths().chunks_per_piece(piece);
         let Some(info) = self.inflight.get_mut(&piece) else {
             return;
         };
@@ -889,7 +937,7 @@ impl PieceTracker {
         }
         let written = info.written;
         if !info.slot_for(peer)
-            && let Some(i) = info.idlest_helper()
+            && let Some(i) = info.displaceable(avg, chunks)
         {
             let gone = &mut info.contributors[i];
             gone.walking = false;

@@ -229,13 +229,19 @@ pub struct InflightWalker {
 pub struct InflightHolder {
     /// The owning peer.
     pub owner: SocketAddr,
-    /// Since it got the piece.
+    /// Since the piece was reserved or last stolen. Not since a promotion: a helper that becomes
+    /// the owner because the owner died keeps the time.
     pub held: Duration,
+    /// Since the piece was reserved, whoever owned it since: how long it has been in flight.
+    pub in_flight: Duration,
     /// Since the owner last wrote a chunk of it (since it got it if none).
     pub owner_idle: Duration,
     /// Chunks of it the owner wrote.
     pub owner_delivered: u32,
-    /// Helpers walking it now.
+    /// Non-owner peers asked for chunks it still misses: how many are helping.
+    pub helping: usize,
+    /// Helpers picking chunks of it to request right now. Mostly none even with many helping: a
+    /// walk ends once its requests are sent.
     pub walkers: Vec<InflightWalker>,
     /// Remembered non-owner contributors (walking or not).
     pub contributors: usize,
@@ -325,6 +331,8 @@ impl ManagedTorrent {
         Some(InflightHolder {
             owner: info.peer,
             held: info.started.elapsed(),
+            in_flight: info.in_flight_since.elapsed(),
+            helping: info.helping(),
             owner_idle: info.owner_last_chunk_at.elapsed(),
             owner_delivered: info.owner_delivered,
             walkers: info

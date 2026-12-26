@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 fn advance(t: &mut PieceTracker, d: Duration) {
     for i in t.inflight.values_mut() {
         i.started -= d;
+        i.in_flight_since -= d;
         i.owner_last_chunk_at -= d;
         i.owner_pace_base.0 -= d;
         i.owner_since -= d;
@@ -98,7 +99,10 @@ impl Sim {
                 }
                 let w: &[_] = if self.waited { &[p0] } else { &[] };
                 for _ in 0..50 {
-                    let helping = match acq(&mut t, &fi, h(i), w, None) {
+                    // Those that come later have a mean piece time.
+                    let avg = Duration::from_millis((self.chunk_ms)(i) * u64::from(self.cpp));
+                    let avg = (self.late > 0 && i > 6).then_some(avg);
+                    let helping = match acq(&mut t, &fi, h(i), w, avg) {
                         AcquireResult::Reserved(_) => false,
                         AcquireResult::Helping(_) => true,
                         _ => {
@@ -175,7 +179,7 @@ fn rv3_sim_table() {
             100,
             |i| if i < 7 { 1000 } else { 20 },
             0,
-            120_000,
+            7_000,
         ),
     ];
     let mut bad = vec![];
@@ -196,7 +200,7 @@ fn rv3_sim_table() {
                 println!("{name:28} {o:?}");
             }
             let silent = silent_until > 0 || rtt > 3000;
-            let most = if silent {
+            let most = if silent || n == 10 {
                 u32::try_from(n).unwrap()
             } else {
                 cap
@@ -442,7 +446,7 @@ fn rv3_undelivered_asks_hold_a_slot() {
         assert_eq!(t.wants_chunk(p0, 63, peer(w), true), WantChunk::Request);
         t.walk_ended(p0, peer(w));
     }
-    assert!(!t.may_help(p0, peer(last), true));
+    assert!(!t.may_help(p0, peer(last), true, None));
     advance(&mut t, Duration::from_secs(4));
     assert!(matches!(
         acq(&mut t, &fi, peer(last), &[p0], None),
@@ -451,6 +455,44 @@ fn rv3_undelivered_asks_hold_a_slot() {
     let info = t.get_inflight(p0).unwrap();
     assert_eq!(info.slots_held(), MAX_HELPERS);
     assert!((1..=last).all(|w| info.is_contributor(peer(w))));
+}
+
+/// At the cap a peer three times faster takes the slowest helper's slot; an equal one, or one of
+/// unknown pace, does not.
+#[test]
+fn rv3_a_much_faster_peer_takes_a_slow_helpers_slot() {
+    let (mut t, fi) = tracker_n(1, 64);
+    let AcquireResult::Reserved(p0) = acq(&mut t, &fi, peer(1), &[], None) else {
+        panic!()
+    };
+    let last = 2 + u8::try_from(MAX_HELPERS).unwrap();
+    for w in 2..last {
+        assert!(matches!(
+            acq(&mut t, &fi, peer(w), &[p0], None),
+            AcquireResult::Helping(_)
+        ));
+        for c in 0..64 {
+            assert_eq!(t.wants_chunk(p0, c, peer(w), true), WantChunk::Request);
+        }
+        t.walk_ended(p0, peer(w));
+    }
+    // Two chunks each in 2 s, peer 4 in 3 s: 64 s and 96 s a piece.
+    advance(&mut t, Duration::from_secs(2));
+    for w in 2..last {
+        for c in [2 * u32::from(w), 2 * u32::from(w) + 1] {
+            let _ = write_by(&mut t, 0, c, peer(w));
+        }
+    }
+    let info = t.inflight.get_mut(&p0).unwrap();
+    info.contributors[2].pace_base.0 -= Duration::from_secs(1);
+    let secs = |s| Some(Duration::from_secs(s));
+    assert!(!t.may_help(p0, peer(last), true, None));
+    assert!(!t.may_help(p0, peer(last), true, secs(40)));
+    assert!(t.may_help(p0, peer(last), true, secs(20)));
+    t.join_help(p0, peer(last), secs(20));
+    let info = t.get_inflight(p0).unwrap();
+    assert_eq!(info.slots_held(), MAX_HELPERS);
+    assert!(info.contributors[2].displaced && info.is_contributor(peer(4)));
 }
 
 /// The owner's estimate counts, not only the time it was on the piece.
@@ -488,4 +530,62 @@ fn rv3_a_quiet_piece_is_not_walked_by_a_peer_with_asks_out() {
     let _ = write_by(&mut t, 0, 0, h);
     advance(&mut t, Duration::from_secs(4));
     assert_eq!(t.quiet_shared_piece(h), Some(p0));
+}
+
+/// Many peers and a small piece, no data yet: each chunk is asked once by the owner and once by
+/// each helper slot, and the count of helpers says so though nobody walks any more.
+#[test]
+fn rv93_small_piece_cap() {
+    let (mut t, fi) = tracker_n(1, 4);
+    let AcquireResult::Reserved(p0) = acq(&mut t, &fi, peer(1), &[], None) else {
+        panic!()
+    };
+    let mut per_chunk = [0usize; 4];
+    for w in 1..42u8 {
+        if w > 1
+            && !matches!(
+                acq(&mut t, &fi, peer(w), &[p0], None),
+                AcquireResult::Helping(_)
+            )
+        {
+            continue;
+        }
+        for endgame in [false, true] {
+            for c in 0..4u32 {
+                if t.wants_chunk(p0, c, peer(w), endgame) == WantChunk::Request {
+                    per_chunk[c as usize] += 1;
+                }
+            }
+        }
+        t.walk_ended(p0, peer(w));
+    }
+    assert_eq!(per_chunk, [1 + MAX_HELPERS; 4]);
+    let info = t.get_inflight(p0).unwrap();
+    assert_eq!((info.walking(), info.helping()), (0, MAX_HELPERS));
+}
+
+/// How long a piece is in flight survives its owner's death and a steal.
+#[test]
+fn rv93_in_flight_since_survives_promotion_and_steal() {
+    let (mut t, fi) = tracker_n(1, 4);
+    let AcquireResult::Reserved(p0) = acq(&mut t, &fi, peer(1), &[], None) else {
+        panic!()
+    };
+    assert!(matches!(
+        acq(&mut t, &fi, peer(2), &[p0], None),
+        AcquireResult::Helping(_)
+    ));
+    advance(&mut t, Duration::from_secs(20));
+    t.release_pieces_owned_by(peer(1));
+    let info = t.get_inflight(p0).unwrap();
+    assert_eq!(info.peer, peer(2));
+    assert!(info.in_flight_since.elapsed() >= Duration::from_secs(20));
+    let fast = Some(Duration::from_millis(1));
+    assert!(matches!(
+        acq(&mut t, &fi, peer(3), &[], fast),
+        AcquireResult::Stolen { .. }
+    ));
+    let info = t.get_inflight(p0).unwrap();
+    assert!(info.started.elapsed() < Duration::from_secs(5));
+    assert!(info.in_flight_since.elapsed() >= Duration::from_secs(20));
 }

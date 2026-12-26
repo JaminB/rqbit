@@ -229,8 +229,11 @@ fn s4_an_owner_switches_to_help_between_chunks() {
     };
     assert_eq!(t.wants_chunk(p1, 0, peer(2), false), WantChunk::Request);
     // A read now waits on p0.
-    assert!(t.could_help(&[p0], peer(2), |_| true, p1));
-    assert_eq!(t.switch_to_help(&[p0], peer(2), |_| true, p1), Some(p0));
+    assert!(t.could_help(&[p0], peer(2), |_| true, p1, None));
+    assert_eq!(
+        t.switch_to_help(&[p0], peer(2), |_| true, p1, None),
+        Some(p0)
+    );
     assert!(
         t.get_inflight(p0)
             .unwrap()
@@ -243,8 +246,8 @@ fn s4_an_owner_switches_to_help_between_chunks() {
     t.walk_ended(p0, peer(2));
     assert!(matches!(acquire(&mut t, &fi, peer(2), &[]), AcquireResult::Helping(x) if x == p1));
     // Not for the waited piece itself, not without the piece, not over a full cap.
-    assert!(!t.could_help(&[p1], peer(2), |_| true, p1));
-    assert!(!t.could_help(&[p0], peer(3), |_| false, p1));
+    assert!(!t.could_help(&[p1], peer(2), |_| true, p1, None));
+    assert!(!t.could_help(&[p0], peer(3), |_| false, p1, None));
 }
 
 /// Nit: a pause while a piece is being hashed queues it again (a resumed torrent fetches it), as
@@ -404,7 +407,7 @@ fn s4_a_left_piece_is_resumed_with_nothing_half_asked() {
         };
         assert_eq!(t.wants_chunk(own, k, me, false), WantChunk::Request);
         asked.push(k);
-        assert_eq!(t.switch_to_help(&[w], me, |_| true, own), Some(w));
+        assert_eq!(t.switch_to_help(&[w], me, |_| true, own, None), Some(w));
         assert_eq!(t.wants_chunk(w, 3, me, false), WantChunk::Request);
         t.walk_ended(w, me);
         // Still waited on: its own piece comes first all the same.
@@ -482,11 +485,14 @@ fn s3_a_slow_owner_lets_a_finished_walker_back_in() {
     assert!(matches!(acquire(&mut t, &fi, h, &[p0]), AcquireResult::Helping(x) if x == p0));
     t.walk_ended(p0, h);
     // Fast so far: both chunks left are near.
-    assert!(!t.may_help(p0, h, true));
+    assert!(!t.may_help(p0, h, true, None));
     // Two chunks in 2 s: chunk 3 is a second away behind chunk 2.
     t.inflight.get_mut(&p0).unwrap().owner_pace_base = (Instant::now() - Duration::from_secs(2), 0);
-    assert!(t.may_help(p0, h, true));
+    assert!(t.may_help(p0, h, true, None));
     let _ = write_by(&mut t, p0.get(), 3, o);
     t.inflight.get_mut(&p0).unwrap().contributors[0].ended_at_written = 3;
-    assert!(!t.may_help(p0, h, true), "the owner reaches chunk 2 next");
+    assert!(
+        !t.may_help(p0, h, true, None),
+        "the owner reaches chunk 2 next"
+    );
 }
