@@ -378,7 +378,10 @@ fn a_lapsed_piece_is_not_stolen_out_of_turn() {
     ask(&mut t, 2, LENDER);
     pass(&mut t, 5_000 * MS);
     let r = acq(&mut t, &fi, peer(1), &[], Some(100 * MS));
-    assert!(matches!(r, AcquireResult::Reserved(x) if x.get() == 0), "{r:?}");
+    assert!(
+        matches!(r, AcquireResult::Reserved(x) if x.get() == 0),
+        "{r:?}"
+    );
 }
 
 /// What the lender wrote of a piece is lost to who takes it over: that counts. Its last chunks are
@@ -396,6 +399,21 @@ fn a_piece_nearly_here_is_not_started_anew() {
     let r = acq(&mut t, &fi, peer(1), &[0], Some(4_000 * MS));
     assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
     assert_eq!(t.get_inflight(p(&t, 0)).unwrap().written, 60);
+}
+
+/// Nothing is taken from a lender while its chunk is being written: the write ends in its piece.
+#[test]
+fn a_piece_being_written_is_not_taken_over() {
+    let (mut t, fi) = tracker(4);
+    t.declare_whole(LENDER, 50 * MS, 50 * MS);
+    acq(&mut t, &fi, LENDER, &[], None);
+    ask(&mut t, 0, LENDER);
+    let writing = t.writes().begin(LENDER);
+    acq(&mut t, &fi, peer(1), &[0], Some(1_000 * MS));
+    assert_eq!(owns(&t, 0), Some(LENDER));
+    drop(writing);
+    acq(&mut t, &fi, peer(1), &[0], Some(1_000 * MS));
+    assert_eq!(owns(&t, 0), Some(peer(1)));
 }
 
 /// Beside strangers that deliver it proves itself on the last piece in line, one at a time, and
