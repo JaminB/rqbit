@@ -601,11 +601,14 @@ impl Client {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Run {
     first: f64,
     /// The longest wait for a later piece past the time it is due.
     longest: f64,
+    /// The waits over 0.3 s: piece, how long. Printed after the play: a print can block on the disk.
+    #[allow(dead_code, reason = "it is only printed")]
+    waits: Vec<(usize, f64)>,
     /// Pieces fetched beyond the film, by all; and those of the lender that were not used.
     wasted: f64,
     /// Of these, not duplicates: brought, then given up with their piece (its peer went, say).
@@ -653,16 +656,14 @@ async fn play(
         start.elapsed().as_secs_f64()
     };
     let read = read_all(film, &c, start, read);
-    let ((), whole, (first, longest)) = tokio::try_join!(turn, async { Ok(whole.await) }, read)?;
-    if let Some(l) = local {
-        println!("  the lender was asked {:?}", l.asked());
-    }
+    let ((), whole, (first, waits)) = tokio::try_join!(turn, async { Ok(whole.await) }, read)?;
     let (of_lender, fetched) = c.fetched()?;
     let (used, accepted) = c.bytes(|c| c.accepted_bytes)?;
     c.completed(120).await?;
     let run = Run {
         first,
-        longest,
+        longest: waits.iter().fold(0.0, |m, w| w.1.max(m)),
+        waits: waits.into_iter().filter(|w| w.1 > 0.3).collect(),
         wasted: fetched.saturating_sub(len) as f64 / film.piece as f64,
         dropped: accepted.saturating_sub(len) as f64 / film.piece as f64,
         unused: (of_lender - used) as f64 / film.piece as f64,
@@ -674,18 +675,18 @@ async fn play(
     Ok(run)
 }
 
-/// Reads the film at `read` KiB/s, as a player does. The first piece's time and the longest wait
-/// for a later one.
+/// Reads the film at `read` KiB/s, as a player does. The first piece's time and the wait for
+/// each later one.
 async fn read_all(
     film: &Film,
     c: &Client,
     start: Instant,
     read: usize,
-) -> anyhow::Result<(f64, f64)> {
+) -> anyhow::Result<(f64, Vec<(usize, f64)>)> {
     let mut stream = c.t.clone().stream(0).await?;
     let pieces = film.data.len().div_ceil(film.piece);
     let mut buf = vec![0u8; film.piece];
-    let (mut first, mut longest) = (0f64, 0f64);
+    let (mut first, mut waits) = (0f64, vec![]);
     let mut due = start;
     for i in 0..pieces {
         sleep_until(due).await;
@@ -703,19 +704,13 @@ async fn read_all(
         if i == 0 {
             first = start.elapsed().as_secs_f64();
         } else {
-            longest = longest.max(waited);
-            if waited > 0.3 {
-                println!(
-                    "  waited {waited:.2} s for piece {i} at {:.1} s",
-                    start.elapsed().as_secs_f64()
-                );
-            }
+            waits.push((i, waited));
         }
         // A player that waited goes on from there.
         due = due.max(Instant::now() - Duration::from_millis(5))
             + Duration::from_secs_f64(film.piece as f64 / (read * KIB) as f64);
     }
-    Ok((first, longest))
+    Ok((first, waits))
 }
 
 const fn odd_eighths(piece: u32) -> bool {
@@ -965,11 +960,13 @@ async fn first_piece() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// RV_RUNS rounds of each row: without the lender, with it, and without again, each time in another
+/// order, as in `first_piece`. One pair of plays says little: two without the lender differ as much.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the gate: some minutes"]
+#[ignore = "the gate: more than an hour; RV_ROWS names some rows"]
 async fn table() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
-    let runs: usize = std::env::var("RV_RUNS").map_or(1, |v| v.parse().unwrap());
+    let runs: usize = std::env::var("RV_RUNS").map_or(5, |v| v.parse().unwrap());
     let only = std::env::var("RV_ROWS").ok();
     let wanted = |r: &Row| (only.as_ref()).is_none_or(|o| o.split(',').any(|n| n == r.name));
     let (mut bad, mut late) = (vec![], vec![]);
@@ -980,34 +977,43 @@ async fn table() -> anyhow::Result<()> {
                 .map(|_| film.seed(r.strangers.1))
                 .collect()
         };
-        let (mut with, mut without) = (vec![], vec![]);
-        for _ in 0..runs {
-            if r.strangers.0 > 0 {
-                without.push(play(&film, &strangers(), None, r.film.2, None).await?);
+        let mut plays = [vec![], vec![], vec![]];
+        for kind in (0..runs).flat_map(|run| (0..3).map(move |i| (run + i) % 3)) {
+            if kind != 1 {
+                if r.strangers.0 > 0 {
+                    let run = play(&film, &strangers(), None, r.film.2, None).await?;
+                    println!("WITHOUT {} {:.0} s {run:.2?}", r.name, run.all);
+                    plays[kind].push(run);
+                }
+                continue;
             }
             let (s, l) = (strangers(), vec![film.seed(r.lender)]);
             let then = r
                 .then
                 .map(|(at, lender, state)| (at, if lender { &l[..] } else { &s[..] }, state));
             let run = play(&film, &s, Some(&l[0]), r.film.2, then).await?;
+            let asked = l[0].asked();
             println!(
-                "LOCAL {} {:.0} s {run:.2?} without {:.2?}",
-                r.name,
-                run.all,
-                without.last()
+                "LOCAL {} {:.0} s {run:.2?} asked {asked:?}",
+                r.name, run.all
             );
-            if !l[0].asked().iter().all(|p| (r.lender.holds)(*p)) {
+            if !asked.iter().all(|p| (r.lender.holds)(*p)) {
                 bad.push(format!("{}: asked what it lacks", r.name));
             }
-            with.push(run);
+            plays[kind].push(run);
         }
+        let [none, with, again] = &plays;
+        let with: Vec<_> = with.iter().collect();
+        let without: Vec<_> = none.iter().chain(again).collect();
         // Median, worst.
-        let of = |runs: &[Run], f: fn(&Run) -> f64| {
-            let mut v: Vec<_> = runs.iter().map(f).collect();
+        let of = |runs: &[&Run], f: fn(&Run) -> f64| {
+            let mut v: Vec<_> = runs.iter().map(|r| f(r)).collect();
             v.sort_by(f64::total_cmp);
+            let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
+            let n = v.len();
             (
-                v.get(v.len() / 2).copied().unwrap_or(0.0),
-                v.last().copied().unwrap_or(0.0),
+                (at(n.saturating_sub(1) / 2) + at(n / 2)) / 2.0,
+                at(n.saturating_sub(1)),
             )
         };
         // What a play without the lender takes varies as much as the bounds that are relative to
@@ -1033,8 +1039,11 @@ async fn table() -> anyhow::Result<()> {
         };
         check("first", |r| r.first, r.waits.0, r.waits.2);
         if r.strangers.0 > 0 {
-            // Each kind of run against its like: the median, and the worst.
-            let (a, b) = (of(&with, |r| r.first), of(&without, |r| r.first));
+            // Each kind of run against its like: the median, and the worst. The worst of as many
+            // runs: more of them have a worse one.
+            let few: Vec<_> = none.iter().collect();
+            let a = of(&with, |r| r.first);
+            let b = (of(&without, |r| r.first).0, of(&few, |r| r.first).1);
             let line = format!(
                 "{} first later: median {:.2} worst {:.2}, bound {FIRST_LATER:.2}",
                 r.name,
