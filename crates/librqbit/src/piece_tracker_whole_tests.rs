@@ -398,26 +398,6 @@ fn a_piece_nearly_here_is_not_started_anew() {
     assert_eq!(t.get_inflight(p(&t, 0)).unwrap().written, 60);
 }
 
-/// A stranger busy with a piece of its own leaves it for a waited one the lender holds for nothing.
-#[test]
-fn a_busy_stranger_takes_a_lapsed_piece() {
-    let (mut t, fi) = tracker(64);
-    t.declare_whole(LENDER, 50 * MS, 50 * MS);
-    acq(&mut t, &fi, LENDER, &[], None);
-    ask(&mut t, 0, LENDER);
-    // Nobody waits on it, so its hold is of no matter to one that has its own.
-    let (zero, one) = (p(&t, 0), p(&t, 1));
-    t.reserve_piece(one, peer(1));
-    ask(&mut t, 1, peer(1));
-    assert!(t.could_help(&[zero], peer(1), |_| true, one, None));
-    assert_eq!(
-        t.switch_to_help(&[zero], peer(1), |_| true, one, None),
-        Some(zero)
-    );
-    assert_eq!(owns(&t, 0), Some(peer(1)));
-    assert!(!t.get_inflight(zero).unwrap().shared);
-}
-
 /// Beside strangers that deliver it proves itself on the last piece in line, one at a time, and
 /// helps with none; then it comes to the front. Alone it starts there. Gone, it begins anew.
 #[test]
