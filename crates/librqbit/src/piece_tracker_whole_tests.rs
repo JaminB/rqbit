@@ -120,10 +120,9 @@ fn owns(t: &PieceTracker, piece: u32) -> Option<PeerHandle> {
     t.get_inflight(p(t, piece)).map(|i| i.peer)
 }
 
-/// The lender brought a piece before, in the time it declares.
+/// The lender brought a piece before.
 fn proven(t: &mut PieceTracker) {
-    let w = t.whole.get_mut(&LENDER).unwrap();
-    (w.proven, w.shown) = (true, w.first);
+    t.proved(LENDER);
 }
 
 /// 1 MiB pieces at 20 MiB/s.
@@ -258,7 +257,7 @@ fn a_lender_has_to_bring_a_piece_first() {
             let (mut t, fi) = tracker(4);
             t.declare_whole(LENDER, 50 * MS, 50 * MS);
             if checked {
-                t.proved(LENDER, 50 * MS);
+                t.proved(LENDER);
             }
             for i in 0..2 {
                 acq(&mut t, &fi, LENDER, &[], None);
@@ -294,25 +293,22 @@ fn a_lenders_lapsed_piece_keeps_its_place() {
     );
 }
 
-/// (b) Nor once it takes longer than it ever did, whatever it declares.
+/// (b) Nor once it is late by what it declared: a second, or half as long again.
 #[test]
 fn a_lender_loses_a_piece_when_it_breaks_its_pace() {
-    for (shown, lost) in [(50, true), (8_000, false)] {
-        let (mut t, fi) = tracker(4);
-        fast(&mut t);
-        t.whole.get_mut(&LENDER).unwrap().shown = shown * MS;
-        acq(&mut t, &fi, LENDER, &[], None);
-        ask(&mut t, 0, LENDER);
-        pass(&mut t, 1_000 * MS);
-        let r = acq(&mut t, &fi, peer(1), &[], Some(1_000 * MS));
-        assert!(
-            matches!(r, AcquireResult::Reserved(x) if x.get() == 1),
-            "{r:?}"
-        );
-        pass(&mut t, 100 * MS);
-        let r = acq(&mut t, &fi, peer(2), &[], Some(1_000 * MS));
-        assert_eq!(matches!(r, AcquireResult::Stolen { .. }), lost, "{r:?}");
-    }
+    let (mut t, fi) = tracker(4);
+    fast(&mut t);
+    acq(&mut t, &fi, LENDER, &[], None);
+    ask(&mut t, 0, LENDER);
+    pass(&mut t, 1_000 * MS);
+    let r = acq(&mut t, &fi, peer(1), &[], Some(1_000 * MS));
+    assert!(
+        matches!(r, AcquireResult::Reserved(x) if x.get() == 1),
+        "{r:?}"
+    );
+    pass(&mut t, 100 * MS);
+    let r = acq(&mut t, &fi, peer(2), &[], Some(1_000 * MS));
+    assert!(matches!(r, AcquireResult::Stolen { .. }), "{r:?}");
 }
 
 /// (c) Nor against a peer that has the piece sooner. Where a reader waits all strangers count
@@ -439,9 +435,9 @@ fn a_new_lender_proves_itself_out_of_the_way() {
     ask(&mut t, 7, LENDER);
     bring(&mut t, 7, 0..N, LENDER);
     let last = p(&t, 7);
-    let taken = t.take_inflight(last).unwrap();
+    t.take_inflight(last).unwrap();
     t.mark_piece_hash_ok(last);
-    t.proved(LENDER, taken.elapsed);
+    t.proved(LENDER);
     let r = acq(&mut t, &fi, LENDER, &[], None);
     assert!(
         matches!(r, AcquireResult::Reserved(x) if x.get() == 1),

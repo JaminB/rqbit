@@ -81,13 +81,10 @@ struct WholePeer {
     strikes: u32,
     /// It brought a piece that passed its check: until then it holds nobody back.
     proven: bool,
-    /// The longest one took it, and when it brought the last.
-    shown: Duration,
-    done: Option<Instant>,
     rest_until: Option<Instant>,
 }
 
-/// How long a piece may take a peer that has shown it needs `t`.
+/// How long a piece may take a peer that said `t`.
 fn grace(t: Duration) -> Duration {
     (t + PACE_HORIZON).max(t * 3 / 2)
 }
@@ -773,20 +770,16 @@ impl PieceTracker {
         (w.first, w.each) = (first, each);
     }
 
-    /// A piece all of `peer`'s passed its check, `elapsed` after it was reserved.
-    pub fn proved(&mut self, peer: PeerHandle, elapsed: Duration) {
-        let Some(w) = self.whole.get_mut(&peer) else {
-            return;
-        };
-        let took = w.done.map_or(elapsed, |d| elapsed.min(d.elapsed()));
-        w.shown = w.shown.max(took);
-        w.done = Some(Instant::now());
-        w.proven = true;
+    /// A piece all of `peer`'s passed its check.
+    pub fn proved(&mut self, peer: PeerHandle) {
+        if let Some(w) = self.whole.get_mut(&peer) {
+            w.proven = true;
+        }
     }
 
     /// `piece` is held by a peer that sends whole pieces, but the hold does not count for the
     /// ordinary `peer`, which takes the piece as if it were queued: the holder never brought one,
-    /// or takes longer than it ever did, or `peer` has the piece sooner (`avg`: its mean piece
+    /// or is late with this one, or `peer` has the piece sooner (`avg`: its mean piece
     /// time), or all ordinary peers together if a reader waits on it.
     fn lapsed(
         &self,
@@ -838,18 +831,13 @@ impl PieceTracker {
         alone.min(all.unwrap_or(Duration::MAX))
     }
 
-    /// Pieces asked of `peer` that it has not brought, but for `piece`.
-    fn ahead(&self, piece: Option<ValidPieceIndex>, peer: PeerHandle) -> u32 {
-        let n = (self.inflight.iter())
-            .filter(|(p, i)| Some(**p) != piece && i.undelivered(peer))
-            .count();
-        u32::try_from(n).unwrap_or(u32::MAX)
-    }
-
     /// How long `piece` asked of `peer` now would take. None: it does not send whole pieces.
     fn expected_in(&self, piece: Option<ValidPieceIndex>, peer: PeerHandle) -> Option<Duration> {
         let w = self.whole.get(&peer)?;
-        Some(w.first + w.each * self.ahead(piece, peer))
+        let ahead = (self.inflight.iter())
+            .filter(|(p, i)| Some(**p) != piece && i.undelivered(peer))
+            .count();
+        Some(w.first + w.each * u32::try_from(ahead).unwrap_or(u32::MAX))
     }
 
     /// `peer` starts on the piece: note when it should bring it, if it sends whole pieces.
@@ -857,16 +845,15 @@ impl PieceTracker {
         let Some(t) = self.expected_in(Some(piece), peer) else {
             return;
         };
-        let ahead = self.ahead(Some(piece), peer);
         let Some(info) = self.inflight.get_mut(&piece) else {
             return;
         };
         let now = Instant::now();
         // One that never brought anything gets no extra time, and rests if others were faster than
         // that: else it would be given the next piece, and the next.
-        let (late, due) = match self.whole.get(&peer).filter(|w| w.proven) {
-            Some(w) => (grace(w.shown * (ahead + 1)), HELPER_IDLE.max(t * 3 / 2)),
-            None => (Duration::ZERO, t * 3 / 2),
+        let (late, due) = match self.whole.get(&peer).is_some_and(|w| w.proven) {
+            true => (grace(t), HELPER_IDLE.max(t * 3 / 2)),
+            false => (Duration::ZERO, t * 3 / 2),
         };
         let e = Some(Expected {
             eta: now + t,

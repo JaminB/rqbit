@@ -2431,7 +2431,7 @@ impl PeerHandler {
                         let pieces = g.get_pieces_mut()?;
                         pieces.mark_piece_hash_ok(chunk_info.piece_index);
                         if taken.from_whole && !taken.shared {
-                            pieces.proved(addr, taken.elapsed);
+                            pieces.proved(addr);
                         }
                     }
                     verdict.given = true;
