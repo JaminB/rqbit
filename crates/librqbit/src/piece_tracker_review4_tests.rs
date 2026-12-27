@@ -291,7 +291,7 @@ impl S4 {
                             o.walks += 1;
                             ps[i].st = St::Walk {
                                 p,
-                                helper: helping.then(|| t.helper_number(p, who)).flatten(),
+                                helper: helping.then(|| t.helper_number(p, who)),
                                 eg: false,
                                 k: 0,
                                 peeked: false,

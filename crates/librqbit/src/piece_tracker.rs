@@ -1605,21 +1605,12 @@ impl PieceTracker {
         })
     }
 
-    /// Which helper of the piece `peer` is, for [`walk_index`]. Peers that send whole pieces do not
-    /// count: does one own the piece, the first helper walks it forward as an owner does, or one
-    /// helper alone would fetch the first half.
-    pub fn helper_number(&self, piece: ValidPieceIndex, peer: PeerHandle) -> Option<usize> {
-        let whole = |p| self.whole.contains_key(p);
-        let Some(info) = self.inflight.get(&piece).filter(|_| !whole(&peer)) else {
-            return Some(0);
-        };
-        let mut ordinary = info.contributors.iter().filter(|c| !whole(&c.peer));
-        let n = ordinary.position(|c| c.peer == peer).unwrap_or(0);
-        if whole(&info.peer) {
-            n.checked_sub(1)
-        } else {
-            Some(n)
-        }
+    /// Which helper of the piece `peer` is, for [`walk_index`].
+    pub fn helper_number(&self, piece: ValidPieceIndex, peer: PeerHandle) -> usize {
+        self.inflight
+            .get(&piece)
+            .and_then(|i| i.contributors.iter().position(|c| c.peer == peer))
+            .unwrap_or(0)
     }
 
     /// Make `peer` a walking helper of `piece` (checked with [`Self::may_help`]). At the cap the
