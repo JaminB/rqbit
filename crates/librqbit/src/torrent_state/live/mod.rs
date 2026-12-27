@@ -1618,6 +1618,7 @@ impl PeerHandler {
             .with_live_mut(self.addr, "acquire_next_piece", |live| {
                 let mut g = self.state.lock_write("acquire_next_piece");
 
+        let all_here_soon = self.all_here_soon();
                 let bf = &live.bitfield;
                 // Extract references to disjoint fields
                 let TorrentStateLocked {
@@ -1662,7 +1663,7 @@ impl PeerHandler {
                         debug!("helping with piece {}", piece);
                         // Its chunks would queue behind all we asked before.
                         if waited.contains(&piece)
-                            && !self.all_here_soon()
+                            && !all_here_soon
                             && pieces.comes_first(piece, self.addr)
                         {
                             for p in pieces.leave_unwaited(self.addr, &waited) {
@@ -2397,7 +2398,11 @@ impl PeerHandler {
             if !checked && taken.from_whole {
                 let alone = !taken.shared;
                 let slot = &state.shared.local_peer;
-                slot.failed(chunk_info.piece_index, alone);
+                match (taken.from_whole, taken.shared) {
+                    (true, shared) => slot.failed(chunk_info.piece_index, !shared),
+                    (false, false) => slot.failed_without(chunk_info.piece_index),
+                    (false, true) => {}
+                }
             }
 
             match checked {

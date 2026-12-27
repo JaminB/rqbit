@@ -46,6 +46,8 @@ enum State {
     Runs,
     /// Connected, reads, sends nothing but keepalives.
     Silent,
+    /// Goes on at a tenth of its pace, and a lender does not say so.
+    Slows,
     /// Closes its connections and takes no new one.
     Gone,
 }
@@ -234,7 +236,11 @@ impl Seed {
     }
 
     fn takes(&self, bytes: usize) -> Duration {
-        Duration::from_secs_f64(bytes as f64 / (self.is.kib_per_sec * KIB) as f64)
+        let t = Duration::from_secs_f64(bytes as f64 / (self.is.kib_per_sec * KIB) as f64);
+        match *self.state.borrow() {
+            State::Slows => t * 10,
+            _ => t,
+        }
     }
 
     fn piece_len(&self, piece: u32) -> usize {
@@ -295,11 +301,11 @@ impl Seed {
             let (block, at) = match *state.borrow_and_update() {
                 State::Gone => return Ok(()),
                 State::Silent => (None, None),
-                State::Runs if self.is.whole => {
+                State::Runs | State::Slows if self.is.whole => {
                     let b = queue.iter().position(|b| fetches.here.contains(&b.0[0]));
                     (b, b.map(|_| Instant::now()).or(fetches.next()))
                 }
-                State::Runs => {
+                State::Runs | State::Slows => {
                     let at = queue.front().map(|(q, asked)| {
                         free.max(*asked + self.is.round_trip) + self.takes(q[2] as usize)
                     });
@@ -880,6 +886,19 @@ fn rows() -> Vec<Row> {
                 "T19",
                 2,
                 is(512, 20),
+                fast,
+                (0.3, 1.5, true),
+                (2.0, true),
+                any,
+            )
+        },
+        // A fast lender that goes on at a tenth of its pace from a third of the film on.
+        Row {
+            then: Some((0.3, true, State::Slows)),
+            ..row(
+                "T21",
+                4,
+                is(256, 20),
                 fast,
                 (0.3, 1.5, true),
                 (2.0, true),
@@ -1472,6 +1491,96 @@ async fn a_piece_the_lender_has_wrong_is_not_asked_of_it_again() -> anyhow::Resu
     c.completed(20).await?;
     let used = c.bytes(|c| c.accepted_bytes)?.1;
     ensure!(used == (film.data.len() + film.piece) as u64, "{used} used");
+    Ok(())
+}
+
+/// A stranger with a bad copy of piece 2 spoils it, first together with the lender, whose copy is
+/// good, then alone. Nobody else has it: the lender is asked for it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piece_a_stranger_spoiled_is_asked_of_the_lender_again() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(2 * KIB, 256).await?;
+    let stranger = film.seed(Is {
+        holds: |p| p == 2,
+        bad: |p| p == 2,
+        ..is(64, 0)
+    });
+    let addr = stranger.listen().await?;
+    let c = film
+        .client(film.torrent.clone(), vec![addr], Default::default())
+        .await?;
+    let on_it = || (c.t.inflight_holder(2)).is_some_and(|h| h.owner_delivered > 1);
+    wait_for("the stranger is on it", 10, on_it).await?;
+    let seed = film.seed(lends(KIB, 2));
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    let mut stream = c.t.clone().stream(0).await?;
+    let mut read = vec![];
+    timeout(Duration::from_secs(40), stream.read_to_end(&mut read)).await??;
+    ensure!(read == *film.data, "the reader got something else");
+    let twice = seed.asked().iter().filter(|p| **p == 2).count();
+    ensure!(
+        twice == 2,
+        "asked for it {twice} times: they never shared it"
+    );
+    Ok(())
+}
+
+/// A lender that looks, whenever it is asked for its pace, whether the torrent can be asked.
+struct Nosy(
+    Lender,
+    std::sync::OnceLock<std::sync::Weak<ManagedTorrent>>,
+    AtomicU32,
+);
+
+impl LocalPeer for Nosy {
+    fn connect(&self) -> Option<DuplexStream> {
+        self.0.connect()
+    }
+
+    fn pace(&self) -> Option<LocalPace> {
+        if let Some(t) = self.1.get().and_then(|t| t.upgrade()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                t.inflight_holder(0);
+                let _ = tx.send(());
+            });
+            if rx.recv_timeout(Duration::from_secs(1)).is_err() {
+                self.2.fetch_add(1, SeqCst);
+            }
+        }
+        self.0.pace()
+    }
+}
+
+/// Its pace is asked for under no lock, also when it helps with a piece the reader waits on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lender_is_asked_for_its_pace_under_no_lock() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(2 * KIB, 256).await?;
+    let stranger = film.seed(Is {
+        holds: |p| p == 2,
+        ..is(32, 0)
+    });
+    let addr = stranger.listen().await?;
+    let c = film
+        .client(film.torrent.clone(), vec![addr], Default::default())
+        .await?;
+    let on_it = || (c.t.inflight_holder(2)).is_some_and(|h| h.owner_delivered > 1);
+    wait_for("the stranger is on it", 10, on_it).await?;
+    let seed = film.seed(lends(KIB, 2));
+    let nosy = Arc::new(Nosy(
+        Lender(seed.clone(), Instant::now()),
+        Default::default(),
+        Default::default(),
+    ));
+    let _ = nosy.1.set(Arc::downgrade(&c.t));
+    c.t.set_local_peer(Some(nosy.clone()))?;
+    let mut stream = c.t.clone().stream(0).await?;
+    let mut read = vec![];
+    timeout(Duration::from_secs(30), stream.read_to_end(&mut read)).await??;
+    ensure!(seed.asked().contains(&2), "it did not help");
+    let locked = nosy.2.load(SeqCst);
+    ensure!(locked == 0, "{locked} times under a lock");
     Ok(())
 }
 

@@ -5,7 +5,7 @@
 //! declares. No stranger hears of it, and it counts in no limit and no number of peers.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -34,14 +34,18 @@ pub(crate) struct LocalPeerSlot {
     /// And how often it was set or taken away, to tell whether a connection is of this one.
     set: RwLock<(u64, Option<Arc<dyn LocalPeer>>)>,
     /// Pieces that failed their check and had chunks of the local peer: it has a bad copy of
-    /// them, or may have. And how many of them it brought alone, so that it is to blame.
-    bad: RwLock<(HashSet<ValidPieceIndex>, usize)>,
+    /// them (true: it brought all of it), or may have.
+    bad: RwLock<HashMap<ValidPieceIndex, bool>>,
 }
 
 impl LocalPeerSlot {
     pub fn set(&self, peer: Option<Arc<dyn LocalPeer>>) {
         let mut g = self.set.write();
-        *g = (g.0 + 1, peer);
+        let old = std::mem::replace(&mut g.1, peer);
+        g.0 += 1;
+        drop(g);
+        // Its own code, so under no lock.
+        drop(old);
     }
 
     pub fn get(&self) -> (u64, Option<Arc<dyn LocalPeer>>) {
@@ -50,20 +54,26 @@ impl LocalPeerSlot {
 
     /// The piece failed its check. `alone`: all of it was the local peer's.
     pub fn failed(&self, piece: ValidPieceIndex, alone: bool) {
+        *self.bad.write().entry(piece).or_default() |= alone;
+    }
+
+    /// It failed with all of it from one ordinary peer: that one spoiled it before too, if the
+    /// local peer was not alone with it then.
+    pub fn failed_without(&self, piece: ValidPieceIndex) {
         let mut bad = self.bad.write();
-        bad.0.insert(piece);
-        bad.1 += usize::from(alone);
+        if bad.get(&piece) == Some(&false) {
+            bad.remove(&piece);
+        }
     }
 
     /// It is not asked for anything any more.
     pub fn given_up(&self) -> bool {
-        self.bad.read().1 >= MAX_BAD
+        self.bad.read().values().filter(|alone| **alone).count() >= MAX_BAD
     }
 
     /// It may be asked for the piece.
     pub fn trusted_with(&self, piece: ValidPieceIndex) -> bool {
-        let bad = self.bad.read();
-        bad.1 < MAX_BAD && !bad.0.contains(&piece)
+        !self.given_up() && !self.bad.read().contains_key(&piece)
     }
 }
 
@@ -158,6 +168,45 @@ mod tests {
         assert!(!slot.given_up() && slot.trusted_with(p(8)) && !slot.trusted_with(p(6)));
         slot.failed(p(7), true);
         assert!(slot.given_up() && !slot.trusted_with(p(8)));
+    }
+
+    /// A stranger that then fails it alone had spoiled it. What the local peer brought alone stays
+    /// barred.
+    #[test]
+    fn a_piece_a_stranger_spoils_alone_is_open_again() {
+        let lengths = librqbit_core::lengths::Lengths::new(16 << 14, 1 << 14).unwrap();
+        let p = |i| lengths.validate_piece_index(i).unwrap();
+        let slot = LocalPeerSlot::default();
+        slot.failed(p(0), false);
+        slot.failed(p(1), true);
+        for i in 0..2 {
+            slot.failed_without(p(i));
+            assert_eq!(slot.trusted_with(p(i)), i == 0);
+        }
+    }
+
+    /// Replaced, it is dropped under no lock: its own code runs then.
+    #[test]
+    fn a_replaced_peer_is_dropped_under_no_lock() {
+        struct Peer(Arc<LocalPeerSlot>, Arc<std::sync::atomic::AtomicBool>);
+        impl LocalPeer for Peer {
+            fn connect(&self) -> Option<tokio::io::DuplexStream> {
+                None
+            }
+            fn pace(&self) -> Option<LocalPace> {
+                None
+            }
+        }
+        impl Drop for Peer {
+            fn drop(&mut self) {
+                let free = self.0.set.try_read().is_some();
+                self.1.store(free, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let (slot, free) = (Arc::new(LocalPeerSlot::default()), Arc::default());
+        slot.set(Some(Arc::new(Peer(slot.clone(), Arc::clone(&free)))));
+        slot.set(None);
+        assert!(free.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
