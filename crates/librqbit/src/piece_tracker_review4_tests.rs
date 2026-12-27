@@ -695,7 +695,8 @@ fn median(f: impl Fn() -> u64) -> u64 {
     v[2]
 }
 
-/// The fast peer's reader does better with helpers than without on a swarm busy with own pieces.
+/// Seven peers busy with pieces of their own: the whole download takes at most 10 % longer with
+/// helpers (measured 4 % less to 4 % more). Two peers pay more, 13 to 41 % (`rv4_busy`).
 #[test]
 fn rv4_helping_does_not_slow_a_busy_swarm() {
     let v = (0..7)
@@ -708,6 +709,7 @@ fn rv4_helping_does_not_slow_a_busy_swarm() {
     let with = median(|| s.run().all_ms.unwrap());
     s.help = false;
     let without = median(|| s.run().all_ms.unwrap());
+    println!("BUSY {with} {without}");
     assert!(with <= without + without / 10, "{with} ms, {without} ms");
 }
 

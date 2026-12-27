@@ -266,6 +266,14 @@ impl ChunkTracker {
         }
         debug!("marking piece={} as broken", index);
         self.queue_pieces.set(index.get() as usize, true);
+        self.forget_chunks(index);
+    }
+
+    /// Fetch every chunk of a piece we do not have again. Does not queue it.
+    pub fn forget_chunks(&mut self, index: ValidPieceIndex) {
+        if self.is_piece_have(index) {
+            return;
+        }
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
         }

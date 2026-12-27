@@ -641,7 +641,7 @@ impl PieceTracker {
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
         // Still in flight if its file was deselected and selected again: the last owner may have
         // written chunks since, and the new one alone is blamed if the hash fails.
-        self.chunks.mark_piece_broken_if_not_have(piece);
+        self.chunks.forget_chunks(piece);
         self.chunks.reserve_needed_piece(piece);
         self.rewalk.remove(&piece);
         self.inflight.insert(piece, InflightPiece::new(peer));
@@ -694,7 +694,7 @@ impl PieceTracker {
         if !info.shared {
             // The stealer alone is blamed if the hash fails, so it fetches every chunk itself.
             info.written = 0;
-            self.chunks.mark_piece_broken_if_not_have(piece);
+            self.chunks.forget_chunks(piece);
             self.chunks.reserve_needed_piece(piece);
         } else {
             // The old owner's requests are cancelled (on_steal); a late chunk is still accepted.

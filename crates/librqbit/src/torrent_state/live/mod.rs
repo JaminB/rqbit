@@ -247,6 +247,12 @@ impl TorrentStateLive {
             .unwrap_or(false)
     }
 
+    /// Wait until nobody writes to the piece.
+    #[cfg(test)]
+    pub(crate) fn wait_piece_lock(&self, piece: ValidPieceIndex) {
+        drop(self.per_piece_locks[piece.get() as usize].write());
+    }
+
     #[cfg(test)]
     pub(crate) fn peer_counters(
         &self,

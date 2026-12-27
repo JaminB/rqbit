@@ -816,8 +816,6 @@ async fn test_e2e_joining_a_waited_piece_keeps_the_peers_requests() -> anyhow::R
 struct FailingRead {
     armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     held_write: HeldWrite,
-    /// Writes done.
-    written: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 type HeldWrite = std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>;
@@ -871,9 +869,7 @@ impl<U: crate::storage::TorrentStorage> crate::storage::TorrentStorage for Faili
         if let Some(rx) = held {
             let _ = rx.recv();
         }
-        let r = self.u.pwrite_all(file_id, offset, buf);
-        (self.c.written).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        r
+        self.u.pwrite_all(file_id, offset, buf)
     }
     fn remove_file(&self, file_id: usize, filename: &std::path::Path) -> anyhow::Result<()> {
         self.u.remove_file(file_id, filename)
@@ -1015,12 +1011,12 @@ async fn test_e2e_a_stealer_is_not_blamed_for_the_old_owner() -> anyhow::Result<
 // the piece: the chunk does not count for it, or that peer would be blamed for it.
 async fn e2e_a_chunk_written_after_a_reselect_does_not_count() -> anyhow::Result<()> {
     use crate::storage::StorageFactoryExt;
-    use std::{collections::HashSet, sync::atomic::Ordering::SeqCst};
+    use std::collections::HashSet;
     setup_test_logging();
     let (files, bytes, _) = torrent_of("test_e2e_reselect", 1).await?;
     let (_a, old) = seeder(files.path(), &bytes, 16353, meta(0, 1)).await?;
-    // 2 s a chunk: it has brought none when we look.
-    let (_b, new) = seeder(files.path(), &bytes, 16354, meta(0, 20)).await?;
+    // It brings chunk 0 and stops.
+    let (_b, new) = seeder(files.path(), &bytes, 16354, meta(1, 0)).await?;
     let storage = FailingRead::default();
     // The window keeps the old owner from asking for the piece again itself.
     let (_dir, _client, handle) = small_client(
@@ -1045,26 +1041,19 @@ async fn e2e_a_chunk_written_after_a_reselect_does_not_count() -> anyhow::Result
     })
     .await
     .context("no write to hold")?;
-    let writes = storage.written.load(SeqCst);
     handle.update_only_files(&HashSet::new())?;
     handle.update_only_files(&HashSet::from([0]))?;
     live.add_peer_if_not_seen(new)?;
     wait(&handle, "the new peer owns it", &|h| h.owner == new).await?;
     release.send(())?;
-    timeout(Duration::from_secs(30), async {
-        while storage.written.load(SeqCst) == writes {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .context("not written")?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let p0 = handle
         .with_metadata(|m| m.lengths().validate_piece_index(0))?
         .unwrap();
+    // The writer holds this lock until it has counted the chunk, or not.
+    tokio::task::block_in_place(|| live.wait_piece_lock(p0));
     let g = live.lock_read("test");
     let chunks = g.get_pieces()?.chunks();
-    let marked: Vec<_> = (0..64)
+    let marked: Vec<_> = (1..64)
         .filter(|&c| chunks.is_chunk_downloaded(p0, c))
         .collect();
     assert!(marked.is_empty(), "counted for the new owner: {marked:?}");
