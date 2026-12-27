@@ -1439,6 +1439,20 @@ impl PeerHandler {
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
         let peers = &self.state.peers;
         let handle = self.addr;
+
+        // Release all pieces owned by this peer (fixes the bug where pieces could be in both
+        // queue_pieces AND inflight_pieces after peer death). Whatever its state is by now: it may
+        // have been disconnected as not needed, and even queued again, with a piece on its way.
+        let released = self
+            .state
+            .lock_write("release_pieces_of_dead_peer")
+            .get_pieces_mut()
+            .map(|p| p.release_pieces_owned_by(handle));
+        if let Ok(n @ 1..) = released {
+            trace!("peer dead, released {n} in-flight pieces back to queue");
+            self.state.new_pieces_notify.notify_waiters();
+        }
+
         let mut pe = match peers.states.get_mut(&handle) {
             Some(peer) => TimedExistence::new(peer, "on_peer_died"),
             None => {
@@ -1456,17 +1470,7 @@ impl PeerHandler {
         match prev {
             PeerState::Connecting(_) => {}
             PeerState::Live(live) => {
-                let mut g = self.state.lock_write("mark_chunk_requests_canceled");
-
-                // Release all pieces owned by this peer (fixes the bug where pieces
-                // could be in both queue_pieces AND inflight_pieces after peer death)
-                let released = g.get_pieces_mut()?.release_pieces_owned_by(self.addr);
-                if released > 0 {
-                    trace!(
-                        "peer dead, released {} in-flight pieces back to queue",
-                        released
-                    );
-                }
+                released?;
 
                 // Also handle any active chunk-level inflight requests.
                 let mut had_inflight = false;
@@ -1479,7 +1483,7 @@ impl PeerHandler {
                     );
                 }
 
-                if released > 0 || had_inflight {
+                if had_inflight {
                     self.state.new_pieces_notify.notify_waiters();
                 }
             }
@@ -1488,7 +1492,12 @@ impl PeerHandler {
                 pe.value_mut().set_state(PeerState::NotNeeded, peers);
                 return Ok(());
             }
-            s @ PeerState::Queued | s @ PeerState::Dead => {
+            PeerState::Queued => {
+                // Not needed, then needed again before this connection had ended.
+                pe.value_mut().set_state(PeerState::Queued, peers);
+                return Ok(());
+            }
+            s @ PeerState::Dead => {
                 warn!(
                     id = self.state.shared.id,
                     info_hash = ?self.state.shared.info_hash,
@@ -1606,8 +1615,10 @@ impl PeerHandler {
             .iter_waited_pieces(&self.state.lengths)
             .collect();
 
+        // The local peer is asked for its pace under no lock.
         let pace = self.local_pace();
         let peer_avg_time = self.piece_time();
+        let all_here_soon = self.all_here_soon();
 
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
@@ -1618,7 +1629,6 @@ impl PeerHandler {
             .with_live_mut(self.addr, "acquire_next_piece", |live| {
                 let mut g = self.state.lock_write("acquire_next_piece");
 
-        let all_here_soon = self.all_here_soon();
                 let bf = &live.bitfield;
                 // Extract references to disjoint fields
                 let TorrentStateLocked {
@@ -2395,8 +2405,7 @@ impl PeerHandler {
                 })?;
 
             // Before it can be handed out again.
-            if !checked && taken.from_whole {
-                let alone = !taken.shared;
+            if !checked {
                 let slot = &state.shared.local_peer;
                 match (taken.from_whole, taken.shared) {
                     (true, shared) => slot.failed(chunk_info.piece_index, !shared),

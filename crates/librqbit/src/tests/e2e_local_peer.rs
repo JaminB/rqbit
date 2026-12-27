@@ -1494,6 +1494,54 @@ async fn a_piece_the_lender_has_wrong_is_not_asked_of_it_again() -> anyhow::Resu
     Ok(())
 }
 
+/// Nothing is selected any more while pieces are on their way: with the next piece the torrent is
+/// finished and lets the lender go. Selected again, at once or once the piece left would be overdue
+/// (3 s), the lender is asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lender_let_go_with_a_piece_on_its_way_is_asked_again() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    for later in [true, false] {
+        let film = Film::new(2 * KIB, 256).await?;
+        let c = film
+            .client(film.torrent.clone(), vec![], Default::default())
+            .await?;
+        // 0.5 s a piece.
+        let seed = film.seed(lends(512, 2));
+        c.t.set_local_peer(Some(lender(&seed)))?;
+        let live = c.t.live().context("not live")?;
+        wait_for("a piece", 10, || c.t.stats().progress_bytes > 0).await?;
+        c.session
+            .update_only_files(&c.t, &HashSet::new())
+            .await
+            .context("select nothing")?;
+        let state = || {
+            let all = PeerStatsFilter {
+                state: PeerStatsFilterState::All,
+            };
+            let peers = live.per_peer_stats_snapshot(all).peers;
+            peers.get(&LOCAL_PEER.to_string()).map(|p| p.state)
+        };
+        timeout(Duration::from_secs(10), async {
+            while state() != Some("not needed") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("it was not let go")?;
+        if later {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+        c.session
+            .update_only_files(&c.t, &HashSet::from([0]))
+            .await?;
+        c.completed(20)
+            .await
+            .with_context(|| format!("later: {later}, asked {:?}", seed.asked()))?;
+        c.session.stop().await;
+    }
+    Ok(())
+}
+
 /// A stranger with a bad copy of piece 2 spoils it, first together with the lender, whose copy is
 /// good, then alone. Nobody else has it: the lender is asked for it again.
 #[tokio::test(flavor = "multi_thread")]
