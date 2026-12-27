@@ -12,10 +12,17 @@ readme = "README.md"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["default-tls", "http-api-client"]
+default = [
+    "default-tls",
+    "http-api-client",
+    "file-regex",
+]
+
+# Added by JaminB, 2026. An option whose feature is off is refused with an error, never passed over.
+file-regex = ["dep:regex"]
 
 tokio-console = ["console-subscriber", "tokio/tracing"]
-http-api = ["axum", "tower-http"]
+http-api = ["dep:regex", "axum", "tower-http"]
 http-api-client = []
 upnp-serve-adapter = ["upnp-serve"]
 webui = []
@@ -70,7 +77,7 @@ serde_urlencoded.workspace = true
 anyhow.workspace = true
 itertools.workspace = true
 http.workspace = true
-regex.workspace = true
+regex = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["json", "socks", "stream"] }
 urlencoding.workspace = true
 byteorder.workspace = true

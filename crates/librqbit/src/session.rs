@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: the local peer.
+// Modified by JaminB, 2026: the local peer, and options whose feature is not built.
 
 use std::{
     borrow::Cow,
@@ -181,6 +181,21 @@ async fn torrent_from_url(
     torrent_from_bytes(b).context("error decoding torrent")
 }
 
+#[cfg(not(feature = "file-regex"))]
+fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
+    _: &ValidatedTorrentMetaV1Info<ByteBuf>,
+    _: &str,
+) -> anyhow::Result<Vec<usize>> {
+    not_built("only_files_regex", "file-regex")
+}
+
+/// An option asks for what is not in this build: refused, never passed over.
+#[cfg(not(feature = "file-regex"))]
+fn not_built<T>(option: &str, feature: &str) -> anyhow::Result<T> {
+    bail!("{option} is set, but librqbit was built without its feature `{feature}`")
+}
+
+#[cfg(feature = "file-regex")]
 fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
     torrent: &ValidatedTorrentMetaV1Info<ByteBuf>,
     filename_re: &str,
