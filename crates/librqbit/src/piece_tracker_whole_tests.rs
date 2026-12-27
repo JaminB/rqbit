@@ -253,6 +253,32 @@ fn faster_strangers_share_out_a_slow_lenders_waited_piece() {
     );
 }
 
+/// Strangers that help with a lender's piece divide it as they would without it: one forward from
+/// the start, the others backward.
+#[test]
+fn helpers_of_a_lenders_piece_leave_no_half_to_one() {
+    for by_lender in [true, false] {
+        let (mut t, fi) = tracker(1);
+        slow(&mut t);
+        let mut peers = vec![peer(1), peer(2), peer(3), peer(4)];
+        if by_lender {
+            acq(&mut t, &fi, LENDER, &[], None);
+            ask(&mut t, 0, LENDER);
+        } else {
+            acq(&mut t, &fi, peers.remove(0), &[], None);
+        }
+        let zero = p(&t, 0);
+        let mut n = vec![];
+        for who in &peers {
+            let r = acq(&mut t, &fi, *who, &[0], Some(1_000 * MS));
+            assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
+            n.push(t.helper_number(zero, *who));
+        }
+        let want = [None, Some(0), Some(1), Some(2)];
+        assert_eq!(n, want[usize::from(!by_lender)..]);
+    }
+}
+
 /// A piece asked behind another is due later.
 #[test]
 fn a_queued_piece_is_not_idle_while_the_one_before_it_comes() {

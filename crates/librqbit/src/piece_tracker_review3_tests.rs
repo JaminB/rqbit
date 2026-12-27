@@ -112,7 +112,7 @@ impl Sim {
                             break;
                         }
                     };
-                    let helper = helping.then(|| t.helper_number(p0, h(i)));
+                    let helper = helping.then(|| t.helper_number(p0, h(i))).flatten();
                     for e in [false, true] {
                         for k in 0..self.cpp {
                             let c = walk_index(self.cpp as usize, k as usize, helper);

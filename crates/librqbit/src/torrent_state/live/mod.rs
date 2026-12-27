@@ -1982,7 +1982,7 @@ impl PeerHandler {
             let chunks: Vec<ChunkInfo> = self.state.lengths.iter_chunk_infos(next).collect();
             let helper = if helping {
                 let g = self.state.lock_read("helper_number");
-                Some(g.get_pieces()?.helper_number(next, handle))
+                g.get_pieces()?.helper_number(next, handle)
             } else {
                 None
             };
