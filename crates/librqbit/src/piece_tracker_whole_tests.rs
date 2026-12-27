@@ -268,10 +268,30 @@ fn a_lender_has_to_bring_a_piece_first() {
             let r = acq(&mut t, &fi, peer(1), waited, Some(1_000 * MS));
             let took = matches!(r, AcquireResult::Stolen { piece, .. } if piece.get() == 0);
             assert_eq!(took, !checked, "{r:?}");
+            assert_eq!(t.whole[&LENDER].proven, checked);
             // Only the one it came to.
             assert_eq!(owns(&t, 1), Some(LENDER));
         }
     }
+}
+
+/// A piece it holds for nothing keeps its place in the queue, also beyond what a stream wants next.
+#[test]
+fn a_lenders_lapsed_piece_keeps_its_place() {
+    let (mut t, fi) = tracker(12);
+    for i in 0..8 {
+        acq(&mut t, &fi, peer(i), &[], None);
+    }
+    t.declare_whole(LENDER, 50 * MS, 50 * MS);
+    acq(&mut t, &fi, LENDER, &[], None);
+    // The last piece of a file is in line before its middle.
+    ask(&mut t, 11, LENDER);
+    assert_eq!(owns(&t, 11), Some(LENDER));
+    let r = acq(&mut t, &fi, peer(8), &[], None);
+    assert!(
+        matches!(r, AcquireResult::Stolen { piece, .. } if piece.get() == 11),
+        "{r:?}"
+    );
 }
 
 /// (b) Nor once it takes longer than it ever did, whatever it declares.
