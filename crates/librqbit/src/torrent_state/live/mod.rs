@@ -893,6 +893,7 @@ impl TorrentStateLive {
             downloaded_and_checked_bytes: downloaded_bytes,
             downloaded_and_checked_pieces: self.stats.downloaded_and_checked_pieces.load(Relaxed),
             fetched_bytes: self.stats.fetched_bytes.load(Relaxed),
+            accepted_bytes: self.stats.accepted_bytes.load(Relaxed),
             uploaded_bytes: self.stats.uploaded_bytes.load(Relaxed),
             total_piece_download_ms: self.stats.total_piece_download_ms.load(Relaxed),
             peer_stats: self.peers.stats(),
@@ -2171,6 +2172,7 @@ impl PeerHandler {
         fn write_to_disk(
             state: &TorrentStateLive,
             addr: PeerHandle,
+            counters: &AtomicPeerCounters,
             piece: &Piece<ByteBuf<'_>>,
             chunk_info: &ChunkInfo,
         ) -> anyhow::Result<()> {
@@ -2260,7 +2262,16 @@ impl PeerHandler {
                 if !ours(&g)? {
                     return Ok(());
                 }
-                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece, addr);
+                let pieces = g.get_pieces_mut()?;
+                let first = !pieces
+                    .chunks()
+                    .is_chunk_downloaded(chunk_info.piece_index, chunk_info.chunk_index);
+                let chunk_marking_result = pieces.mark_chunk_downloaded(piece, addr);
+                if first && chunk_marking_result.is_some() {
+                    for c in [&counters.accepted_bytes, &state.stats.accepted_bytes] {
+                        c.fetch_add(piece.len() as u64, Ordering::Relaxed);
+                    }
+                }
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
                 match chunk_marking_result {
@@ -2428,7 +2439,7 @@ impl PeerHandler {
             .shared
             .spawner
             .block_in_place_with_semaphore(|| {
-                write_to_disk(&self.state, self.addr, &piece, &chunk_info)
+                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
             })
             .await
             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;

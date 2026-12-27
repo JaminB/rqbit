@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: accepted_bytes.
+
 use std::{
     sync::{
         Arc,
@@ -11,6 +13,10 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 #[derive(Default, Debug)]
 pub(crate) struct PeerCountersAtomic {
     pub fetched_bytes: AtomicU64,
+    /// Of the bytes fetched, those that were used: chunks written that nobody had brought before.
+    /// Not counted: late chunks (cancelled, or of a piece taken over or done) and duplicates.
+    /// A chunk fetched anew (its piece was taken over or its hash failed) counts again.
+    pub accepted_bytes: AtomicU64,
     pub uploaded_bytes: AtomicU64,
     pub total_time_connecting_ms: AtomicU64,
     pub incoming_connections: AtomicU32,

@@ -7,7 +7,7 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashSet, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
@@ -20,7 +20,7 @@ use anyhow::{Context, bail, ensure};
 use librqbit_core::hash_id::Id20;
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     sync::{mpsc, watch},
     time::{Instant, sleep_until, timeout},
 };
@@ -30,7 +30,7 @@ use crate::{
     ManagedTorrent, PeerConnectionOptions, Session, SessionOptions, create_torrent,
     spawn_utils::BlockingSpawner,
     tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
-    torrent_state::peer::stats::snapshot::{PeerStatsFilter, PeerStatsFilterState},
+    torrent_state::peer::stats::snapshot::{PeerCounters, PeerStatsFilter, PeerStatsFilterState},
 };
 
 const KIB: usize = 1024;
@@ -78,13 +78,123 @@ const fn lends(kib_per_sec: usize, ms: u64) -> Is {
     }
 }
 
+/// The whole pieces a lender fetches for the blocks asked of it, one after the other over its path.
+/// The rule for cancelled ones, which the bridge follows too:
+/// - a block cancelled is never sent;
+/// - a piece with no block left is dropped at once if its bytes are not on their way yet;
+/// - if they are, it is given up as soon as another piece is asked, and else fetched to its end;
+/// - the last piece fetched is kept, so asked again it is not fetched again.
+struct Fetches {
+    round_trip: Duration,
+    /// Piece, when asked, its time on the path.
+    queue: VecDeque<(u32, Instant, Duration)>,
+    /// The path carried something till then.
+    free: Instant,
+    here: HashSet<u32>,
+    last: Option<u32>,
+}
+
+impl Fetches {
+    fn new(round_trip: Duration) -> Self {
+        Self {
+            round_trip,
+            queue: Default::default(),
+            free: Instant::now(),
+            here: Default::default(),
+            last: None,
+        }
+    }
+
+    /// The next piece is here at.
+    fn next(&self) -> Option<Instant> {
+        self.queue
+            .front()
+            .map(|(_, asked, takes)| self.free.max(*asked + self.round_trip) + *takes)
+    }
+
+    /// A block of the piece was asked. True: it is to be fetched.
+    fn ask(&mut self, piece: u32, takes: Duration, now: Instant) -> bool {
+        let new = !self.here.contains(&piece) && self.queue.iter().all(|q| q.0 != piece);
+        if new {
+            self.queue.push_back((piece, now, takes));
+        }
+        new
+    }
+
+    /// The pieces with a block asked are `wanted` now.
+    fn wanted(&mut self, wanted: &HashSet<u32>, now: Instant) {
+        self.here
+            .retain(|p| wanted.contains(p) || self.last == Some(*p));
+        let another = self.queue.iter().any(|q| wanted.contains(&q.0));
+        let Some(&(front, asked, _)) = self.queue.front() else {
+            return;
+        };
+        let under_way = self.free.max(asked + self.round_trip) <= now;
+        let keep = (under_way && !another).then_some(front);
+        self.queue
+            .retain(|q| wanted.contains(&q.0) || keep == Some(q.0));
+        if under_way && self.queue.front().is_none_or(|q| q.0 != front) {
+            self.free = now;
+        }
+    }
+
+    fn arrived(&mut self) -> Option<u32> {
+        self.free = self.next()?;
+        self.last = self.queue.pop_front().map(|q| q.0);
+        self.here.extend(self.last);
+        self.last
+    }
+}
+
+#[test]
+fn a_cancelled_piece_makes_way() {
+    let ms = Duration::from_millis;
+    let t0 = Instant::now();
+    let set = |p: &[u32]| p.iter().copied().collect::<HashSet<_>>();
+    let mut f = Fetches::new(ms(100));
+    f.free = t0;
+    assert!(f.ask(1, ms(1000), t0) && f.ask(2, ms(1000), t0));
+    f.wanted(&set(&[1, 2]), t0);
+    // 1 is under way when both are cancelled; then 9 is asked.
+    let t = t0 + ms(500);
+    f.wanted(&set(&[]), t);
+    assert_eq!(f.queue.len(), 1, "2 had not begun");
+    assert!(f.ask(9, ms(1000), t));
+    f.wanted(&set(&[9]), t);
+    assert_eq!(f.next(), Some(t + ms(1100)), "it waits for nothing");
+    assert_eq!(f.arrived(), Some(9));
+    assert!(f.ask(1, ms(1000), t + ms(1100)), "1 was given up");
+}
+
+#[test]
+fn a_cancelled_piece_asked_again_is_not_fetched_again() {
+    let ms = Duration::from_millis;
+    let t0 = Instant::now();
+    let mut f = Fetches::new(ms(100));
+    f.free = t0;
+    let one: HashSet<_> = [1].into();
+    assert!(f.ask(1, ms(1000), t0));
+    f.wanted(&HashSet::new(), t0 + ms(500));
+    // Still under way.
+    assert!(!f.ask(1, ms(1000), t0 + ms(600)));
+    assert_eq!(f.next(), Some(t0 + ms(1100)));
+    f.wanted(&HashSet::new(), t0 + ms(700));
+    assert_eq!(f.arrived(), Some(1));
+    // And once it is here.
+    f.wanted(&HashSet::new(), t0 + ms(1200));
+    assert!(!f.ask(1, ms(1000), t0 + ms(1300)));
+    f.wanted(&one, t0 + ms(1300));
+    assert!(f.here.contains(&1) && f.queue.is_empty());
+}
+
 struct Seed {
     is: Is,
     data: Arc<Vec<u8>>,
     piece: usize,
     state: watch::Sender<State>,
-    /// Pieces asked, each once a connection, in order.
+    /// Whole pieces: those it set out to fetch, in order, and those it has fetched.
     asked: Mutex<Vec<u32>>,
+    fetched: Mutex<Vec<u32>>,
     conns: AtomicU32,
 }
 
@@ -96,6 +206,7 @@ impl Seed {
             piece,
             state: watch::channel(State::Runs).0,
             asked: Default::default(),
+            fetched: Default::default(),
             conns: Default::default(),
         })
     }
@@ -162,22 +273,24 @@ impl Seed {
 
         let mut state = self.state.subscribe();
         let mut queue: VecDeque<([u32; 3], Instant)> = VecDeque::new();
-        // Whole pieces: when each is here. The path carries one after the other.
-        let mut arrives: HashMap<u32, Instant> = HashMap::new();
+        let mut fetches = Fetches::new(self.is.round_trip);
         let mut free = Instant::now();
         let mut alive = tokio::time::interval(Duration::from_secs(3));
         loop {
-            let s = *state.borrow_and_update();
-            let next = match s {
+            // The next block that can go, and when. None of it: when the next piece is here.
+            let (block, at) = match *state.borrow_and_update() {
                 State::Gone => return Ok(()),
-                State::Silent => None,
-                State::Runs if self.is.whole => (0..queue.len())
-                    .map(|i| (i, arrives[&queue[i].0[0]]))
-                    .min_by_key(|x| x.1),
-                State::Runs => queue.front().map(|(q, at)| {
-                    let from = free.max(*at + self.is.round_trip);
-                    (0, from + self.takes(q[2] as usize))
-                }),
+                State::Silent => (None, None),
+                State::Runs if self.is.whole => {
+                    let b = queue.iter().position(|b| fetches.here.contains(&b.0[0]));
+                    (b, b.map(|_| Instant::now()).or(fetches.next()))
+                }
+                State::Runs => {
+                    let at = queue.front().map(|(q, asked)| {
+                        free.max(*asked + self.is.round_trip) + self.takes(q[2] as usize)
+                    });
+                    (at.map(|_| 0), at)
+                }
             };
             tokio::select! {
                 m = rx.recv() => {
@@ -187,31 +300,28 @@ impl Seed {
                     }
                     let n = |i: usize| u32::from_be_bytes(m[i..i + 4].try_into().unwrap());
                     let q = [n(1), n(5), n(9)];
+                    let now = Instant::now();
                     if m[0] == 8 {
                         queue.retain(|x| x.0 != q);
-                        continue;
+                    } else {
+                        queue.push_back((q, now));
                     }
-                    if let std::collections::hash_map::Entry::Vacant(v) = arrives.entry(q[0]) {
-                        self.asked.lock().unwrap().push(q[0]);
-                        let from = Instant::now() + self.is.round_trip;
-                        let at = if self.is.whole {
-                            free = free.max(from) + self.takes(self.piece_len(q[0]));
-                            free
-                        } else {
-                            from
-                        };
-                        v.insert(at);
+                    if self.is.whole {
+                        if m[0] == 6 && fetches.ask(q[0], self.takes(self.piece_len(q[0])), now) {
+                            self.asked.lock().unwrap().push(q[0]);
+                        }
+                        fetches.wanted(&queue.iter().map(|b| b.0[0]).collect(), now);
                     }
-                    queue.push_back((q, Instant::now()));
                 }
                 _ = state.changed() => {}
                 _ = alive.tick() => w.write_all(&[0; 4]).await?,
-                _ = sleep_until(next.map_or_else(Instant::now, |n| n.1)), if next.is_some() => {
-                    let (i, at) = next.unwrap();
+                _ = sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => {
+                    let Some(i) = block else {
+                        self.fetched.lock().unwrap().extend(fetches.arrived());
+                        continue;
+                    };
                     let ([piece, begin, len], _) = queue.remove(i).unwrap();
-                    if !self.is.whole {
-                        free = at;
-                    }
+                    free = at.unwrap();
                     let from = piece as usize * self.piece + begin as usize;
                     let mut m = Vec::with_capacity(13 + len as usize);
                     m.extend((9 + len).to_be_bytes());
@@ -220,6 +330,10 @@ impl Seed {
                     m.extend(begin.to_be_bytes());
                     m.extend(&self.data[from..from + len as usize]);
                     w.write_all(&m).await?;
+                    if self.is.whole {
+                        let left = queue.iter().map(|b| b.0[0]).collect();
+                        fetches.wanted(&left, Instant::now());
+                    }
                 }
             }
         }
@@ -361,14 +475,18 @@ struct Client {
 impl Client {
     /// Bytes fetched: of the lender, of everybody.
     fn fetched(&self) -> anyhow::Result<(u64, u64)> {
+        self.bytes(|c| c.fetched_bytes)
+    }
+
+    fn bytes(&self, which: fn(&PeerCounters) -> u64) -> anyhow::Result<(u64, u64)> {
         let live = self.t.live().context("not live")?;
         let all = live.per_peer_stats_snapshot(PeerStatsFilter {
             state: PeerStatsFilterState::All,
         });
-        let of = |a: &str| all.peers.get(a).map_or(0, |p| p.counters.fetched_bytes);
+        let of = |a: &str| all.peers.get(a).map_or(0, |p| which(&p.counters));
         Ok((
             of(&LOCAL_PEER.to_string()),
-            all.peers.values().map(|p| p.counters.fetched_bytes).sum(),
+            all.peers.values().map(|p| which(&p.counters)).sum(),
         ))
     }
 
@@ -684,6 +802,65 @@ async fn a_slow_lender_starts_at_the_play_head_beside_choking_strangers() -> any
     ensure!(buf[..] == film.data[..buf.len()]);
     let asked = seed.asked();
     ensure!(asked[..3] == [0, 1, 2], "{asked:?}");
+    Ok(())
+}
+
+/// The reader jumps to a piece a slow stranger holds, while the lender fetches others: it cancels
+/// those and helps, and the piece does not wait behind them. Each peer's bytes used are told, late
+/// and duplicate ones not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waited_piece_does_not_queue_behind_cancelled_ones() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(12 * KIB, KIB).await?;
+    // 16 s for its only piece.
+    let stranger = film.seed(Is {
+        holds: |p| p == 10,
+        ..is(64, 0)
+    });
+    let c = film
+        .client(
+            film.torrent.clone(),
+            vec![stranger.listen().await?],
+            Default::default(),
+        )
+        .await?;
+    timeout(Duration::from_secs(20), async {
+        while c.fetched().is_ok_and(|f| f.1 < 48 * KIB as u64) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    // 2 s a piece.
+    let seed = film.seed(lends(512, 50));
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    let mut stream = c.t.clone().stream(0).await?;
+    let mut buf = vec![0u8; film.piece];
+    timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await??;
+    let had = seed.fetched.lock().unwrap().len();
+
+    let from = 10 * film.piece;
+    stream.seek(std::io::SeekFrom::Start(from as u64)).await?;
+    timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await??;
+    ensure!(buf[..] == film.data[from..from + film.piece]);
+    let fetched = seed.fetched.lock().unwrap()[had..].to_vec();
+    // The one under way may have come in before the lender was sent to piece 10, no other.
+    let before = fetched.iter().position(|p| *p == 10);
+    ensure!(before.is_some_and(|n| n <= 1), "{fetched:?}");
+
+    c.completed(60).await?;
+    let (lent, all) = c.bytes(|c| c.accepted_bytes)?;
+    let len = film.data.len() as u64;
+    ensure!(all == len, "used {all} of {len}");
+    ensure!(lent < all && lent >= 11 * film.piece as u64, "{lent}");
+    let live = c.t.live().context("not live")?;
+    ensure!(live.stats_snapshot().accepted_bytes == all);
+    ensure!(c.fetched()?.1 >= all);
+    // Cancelled pieces were fetched when asked again, none of them twice to the end.
+    let mut fetched = seed.fetched.lock().unwrap().clone();
+    let n = fetched.len();
+    fetched.sort_unstable();
+    fetched.dedup();
+    ensure!(fetched.len() == n && n == 12, "{n} {fetched:?}");
     Ok(())
 }
 

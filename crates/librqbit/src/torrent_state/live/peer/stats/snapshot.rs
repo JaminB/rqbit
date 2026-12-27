@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: accepted_bytes.
+
 use std::{collections::HashMap, sync::atomic::Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,11 @@ use crate::{
 pub struct PeerCounters {
     pub incoming_connections: u32,
     pub fetched_bytes: u64,
+    /// Of the bytes fetched, those that were used: chunks written that nobody had brought before.
+    /// Not counted: late chunks (cancelled, or of a piece taken over or done) and duplicates.
+    /// A chunk fetched anew (its piece was taken over or its hash failed) counts again.
+    #[serde(default)]
+    pub accepted_bytes: u64,
     pub uploaded_bytes: u64,
     pub total_time_connecting_ms: u64,
     pub connection_attempts: u32,
@@ -36,6 +43,7 @@ impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
         Self {
             incoming_connections: counters.incoming_connections.load(Ordering::Relaxed),
             fetched_bytes: counters.fetched_bytes.load(Ordering::Relaxed),
+            accepted_bytes: counters.accepted_bytes.load(Ordering::Relaxed),
             uploaded_bytes: counters.uploaded_bytes.load(Ordering::Relaxed),
             total_time_connecting_ms: counters.total_time_connecting_ms.load(Ordering::Relaxed),
             connection_attempts: counters

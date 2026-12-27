@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: accepted_bytes.
+
 use std::time::Duration;
 
 use serde::Serialize;
@@ -9,6 +11,8 @@ pub struct StatsSnapshot {
     pub downloaded_and_checked_bytes: u64,
 
     pub fetched_bytes: u64,
+    /// The sum of the peers' `accepted_bytes`, also of peers gone since.
+    pub accepted_bytes: u64,
     pub uploaded_bytes: u64,
 
     pub downloaded_and_checked_pieces: u64,
