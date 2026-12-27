@@ -1369,6 +1369,7 @@ async fn a_lender_counts_as_no_peer() -> anyhow::Result<()> {
     .await?;
     let live = c.t.live().context("not live")?;
     ensure!(!live.add_peer_if_not_seen(LOCAL_PEER)?);
+    ensure!(live.local_peer_bytes().is_none());
     let seed = film.seed(lends(KIB, 2));
     c.t.set_local_peer(Some(lender(&seed)))?;
     timeout(Duration::from_secs(20), async {
@@ -1388,6 +1389,13 @@ async fn a_lender_counts_as_no_peer() -> anyhow::Result<()> {
     ensure!(live.pex_peers() == [addr], "{:?}", live.pex_peers());
     c.completed(20).await?;
     ensure!(live.stats_snapshot().peer_stats.seen == 1);
+    // The stranger chokes: all of the film is the lender's.
+    let (fetched, accepted) = live.local_peer_bytes().context("not there")?;
+    ensure!(accepted == 4 * 1024 * KIB as u64, "{accepted}");
+    ensure!(
+        fetched == c.fetched()?.0 && fetched >= accepted,
+        "{fetched}"
+    );
     Ok(())
 }
 

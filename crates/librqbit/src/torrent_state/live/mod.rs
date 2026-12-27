@@ -923,6 +923,16 @@ impl TorrentStateLive {
         }
     }
 
+    /// The bytes the local peer brought since the torrent went live: (fetched, accepted). None: it
+    /// never joined.
+    pub fn local_peer_bytes(&self) -> Option<(u64, u64)> {
+        self.peers.with_peer(LOCAL_PEER, |p| {
+            let c = &p.stats.counters;
+            let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            (of(&c.fetched_bytes), of(&c.accepted_bytes))
+        })
+    }
+
     pub async fn wait_until_completed(&self) {
         if self.is_finished() {
             return;
