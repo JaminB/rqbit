@@ -337,6 +337,24 @@ fn a_lenders_piece_goes_to_who_has_it_sooner() {
     assert!(!taken(&[0], 4_000, 10));
 }
 
+/// A piece only one may fetch (its hash failed) is not taken by all strangers together, or it would
+/// go to and fro.
+#[test]
+fn a_piece_for_one_is_weighed_against_one() {
+    let (mut t, fi) = tracker(64);
+    t.declare_whole(LENDER, 3_000 * MS, 3_000 * MS);
+    proven(&mut t);
+    let zero = p(&t, 0);
+    t.no_share.insert(zero);
+    acq(&mut t, &fi, LENDER, &[], None);
+    ask(&mut t, 0, LENDER);
+    (0..90).for_each(|_| t.strangers.add());
+    acq(&mut t, &fi, peer(1), &[0], Some(4_000 * MS));
+    assert_eq!(owns(&t, 0), Some(LENDER));
+    acq(&mut t, &fi, peer(1), &[0], Some(2_000 * MS));
+    assert_eq!(owns(&t, 0), Some(peer(1)));
+}
+
 /// Beside strangers that deliver it proves itself on the last piece in line, one at a time, and
 /// helps with none; then it comes to the front. Alone it starts there. Gone, it begins anew.
 #[test]

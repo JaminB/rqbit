@@ -809,7 +809,8 @@ impl PieceTracker {
             return true;
         };
         let mut needs = avg.unwrap_or(Duration::MAX);
-        if waited {
+        // All together, unless only one may fetch it.
+        if waited && !self.no_share.contains(&piece) {
             let all = self.strangers_bring(self.missing(piece, info));
             needs = needs.min(Duration::try_from_secs_f64(all).unwrap_or(Duration::MAX));
         }
