@@ -1476,10 +1476,24 @@ impl PieceTracker {
         current: ValidPieceIndex,
         avg: Option<Duration>,
     ) -> bool {
-        !waited.contains(&current) && waited.iter().any(|&w| self.may_help(w, peer, has(w), avg))
+        !waited.contains(&current)
+            && (waited.iter()).any(|&w| {
+                self.may_help(w, peer, has(w), avg) || self.may_take(w, peer, has(w), avg)
+            })
     }
 
-    /// Join a waited piece as a walking helper, leaving `current` to be walked again later.
+    fn may_take(
+        &self,
+        w: ValidPieceIndex,
+        peer: PeerHandle,
+        has: bool,
+        avg: Option<Duration>,
+    ) -> bool {
+        has && self.lapsed(w, peer, avg, true)
+    }
+
+    /// Join a waited piece as a walking helper, leaving `current` to be walked again later. Or take
+    /// it over, if its holder does not count: then `peer` owns it.
     pub fn switch_to_help(
         &mut self,
         waited: &[ValidPieceIndex],
@@ -1491,11 +1505,14 @@ impl PieceTracker {
         if waited.contains(&current) {
             return None;
         }
-        let w = waited
-            .iter()
-            .copied()
-            .find(|&w| self.may_help(w, peer, has(w), avg))?;
-        self.join_help(w, peer, avg);
+        let w = waited.iter().copied().find(|&w| {
+            self.may_help(w, peer, has(w), avg) || self.may_take(w, peer, has(w), avg)
+        })?;
+        if self.may_take(w, peer, has(w), avg) {
+            self.take_from_holder(w, peer);
+        } else {
+            self.join_help(w, peer, avg);
+        }
         // Its own piece: the rest of its chunks are asked by it once its walk on `w` ends.
         self.rewalk.insert(current);
         Some(w)

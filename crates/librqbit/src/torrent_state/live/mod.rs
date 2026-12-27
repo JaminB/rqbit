@@ -1837,7 +1837,11 @@ impl PeerHandler {
     /// peer has and could help with under the cap, join it as a helper. Cheap when no read waits.
     /// Its unserved requests of its own unwaited pieces are cancelled (and asked again later): the
     /// waited chunks would queue behind them at the peer.
-    fn switch_to_help(&self, current: ValidPieceIndex) -> crate::Result<Option<ValidPieceIndex>> {
+    /// Whether it helps with the piece, or took it over from the local peer.
+    fn switch_to_help(
+        &self,
+        current: ValidPieceIndex,
+    ) -> crate::Result<Option<(ValidPieceIndex, bool)>> {
         if self.all_here_soon() {
             return Ok(None);
         }
@@ -1875,11 +1879,14 @@ impl PeerHandler {
         {
             return Ok(None);
         }
-        let (to, left) = {
+        let (to, helps, left) = {
             let mut g = self.state.lock_write("switch_to_help");
             let pieces = g.get_pieces_mut()?;
             match pieces.switch_to_help(&waited, self.addr, has_it, current, avg) {
-                Some(w) => (w, pieces.leave_unwaited(self.addr, &waited)),
+                Some(w) => {
+                    let helps = pieces.get_inflight(w).is_none_or(|i| i.peer != self.addr);
+                    (w, helps, pieces.leave_unwaited(self.addr, &waited))
+                }
                 None => return Ok(None),
             }
         };
@@ -1891,11 +1898,14 @@ impl PeerHandler {
                     live.cancel_inflight_requests_for_piece(p);
                 }
             });
+        if !helps {
+            self.state.peers.on_steal(LOCAL_PEER, self.addr, to);
+        }
         if self.local.is_some() {
             // What it left is free for the others.
             self.state.notify_new_pieces();
         }
-        Ok(Some(to))
+        Ok(Some((to, helps)))
     }
 
     // The job of this is to request chunks and also to keep peer alive.
@@ -1903,7 +1913,7 @@ impl PeerHandler {
     async fn task_peer_chunk_requester(&self) -> crate::Result<()> {
         let handle = self.addr;
         // A waited piece to help next, chosen between chunks of a piece of our own.
-        let mut switch_to: Option<ValidPieceIndex> = None;
+        let mut switch_to: Option<(ValidPieceIndex, bool)> = None;
         self.wait_for_bitfield().await;
 
         let mut update_interest = {
@@ -1958,7 +1968,7 @@ impl PeerHandler {
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
             let acquired = match switch_to.take() {
-                Some(w) => Some((w, true)),
+                Some(w) => Some(w),
                 None => self.acquire_next_piece()?,
             };
             let (next, helping) = match acquired {
@@ -2569,7 +2579,7 @@ impl PeerHandler {
     async fn wait_for_slot_or_reader(
         &self,
         current: ValidPieceIndex,
-    ) -> crate::Result<Option<ValidPieceIndex>> {
+    ) -> crate::Result<Option<(ValidPieceIndex, bool)>> {
         loop {
             let reader = self.state.new_pieces_notify.notified();
             if let Some(w) = self.switch_to_help(current)? {
