@@ -902,6 +902,50 @@ fn rows() -> Vec<Row> {
     ]
 }
 
+/// Only the first piece, of the rows RV_ROWS names, RV_RUNS times: without the lender, with it, and
+/// without again, each time in another order. The third says what chance alone makes of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn first_piece() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let runs: usize = std::env::var("RV_RUNS").map_or(3, |v| v.parse().unwrap());
+    let only = std::env::var("RV_ROWS")?;
+    for r in rows()
+        .iter()
+        .filter(|r| only.split(',').any(|n| n == r.name))
+    {
+        let film = Film::new(r.film.0, r.film.1).await?;
+        for run in 0..runs {
+            let mut took = [0f64; 3];
+            for i in 0..3 {
+                let kind = (run + i) % 3;
+                let mut addrs = vec![];
+                for _ in 0..r.strangers.0 {
+                    addrs.push(film.seed(r.strangers.1).listen().await?);
+                }
+                let c = film
+                    .client(film.torrent.clone(), addrs, Default::default())
+                    .await?;
+                let start = Instant::now();
+                let l = film.seed(r.lender);
+                c.t.set_local_peer((kind == 1).then(|| lender(&l)))?;
+                let mut stream = c.t.clone().stream(0).await?;
+                let mut buf = vec![0u8; film.piece];
+                timeout(Duration::from_secs(120), stream.read_exact(&mut buf)).await??;
+                took[kind] = start.elapsed().as_secs_f64();
+                c.session.stop().await;
+            }
+            let [none, lender, again] = took;
+            println!(
+                "FIRST {} starts with {}: none {none:.2} lender {lender:.2} again {again:.2}",
+                r.name,
+                run % 3
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "the gate: some minutes"]
 async fn table() -> anyhow::Result<()> {
