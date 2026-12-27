@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: the local peer.
+
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -1376,6 +1378,7 @@ impl Session {
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
+                local_peer: Default::default(),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(

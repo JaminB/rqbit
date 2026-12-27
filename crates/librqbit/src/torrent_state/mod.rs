@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: inflight_holder().
+// Modified by JaminB, 2026: inflight_holder(), set_local_peer().
 
 pub mod initializing;
 pub mod live;
@@ -197,6 +197,8 @@ pub struct ManagedTorrentShared {
     pub(crate) magnet_name: Option<String>,
 
     pub(crate) client_name_and_version: String,
+
+    pub(crate) local_peer: RwLock<Option<Arc<dyn crate::LocalPeer>>>,
 }
 
 impl ManagedTorrentShared {
@@ -321,6 +323,28 @@ impl ManagedTorrent {
             ManagedTorrentState::Live(live) => Some(live.clone()),
             _ => None,
         }
+    }
+
+    /// Another source of this torrent's pieces in this process: it joins as a peer at
+    /// [`crate::LOCAL_PEER`] beside the ordinary ones. In any state of the torrent; kept over a
+    /// pause. Setting it again connects it at once if it is not connected (instead of after the
+    /// wait that follows an error); None disconnects it, also needed before setting another one.
+    /// Refused for a private torrent.
+    pub fn set_local_peer(&self, peer: Option<Arc<dyn crate::LocalPeer>>) -> anyhow::Result<()> {
+        let private = || {
+            self.metadata
+                .load()
+                .as_ref()
+                .is_some_and(|m| m.info.info().private)
+        };
+        if peer.is_some() && private() {
+            bail!("the torrent is private");
+        }
+        *self.shared.local_peer.write() = peer;
+        if let Some(live) = self.live() {
+            live.on_local_peer_set();
+        }
+        Ok(())
     }
 
     /// Who fetches `piece` right now. None when the torrent is not live or the piece is not in

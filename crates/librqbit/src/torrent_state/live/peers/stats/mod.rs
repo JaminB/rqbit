@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: the local peer.
+
 use std::sync::atomic::AtomicU32;
 
 use crate::{
@@ -36,7 +38,8 @@ impl AggregatePeerStatsAtomic {
 
     fn live_kind_counter(&self, l: &LivePeerState) -> &AtomicU32 {
         match l.connection_kind {
-            ConnectionKind::Tcp => &self.live_tcp,
+            // (A local peer is not counted.)
+            ConnectionKind::Tcp | ConnectionKind::Local => &self.live_tcp,
             ConnectionKind::Utp => &self.live_utp,
             ConnectionKind::Socks => &self.live_socks,
         }

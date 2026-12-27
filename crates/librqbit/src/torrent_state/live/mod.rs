@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: helpers walk, switch to and complete a waited piece.
+// Modified by JaminB, 2026: helpers walk, switch to and complete a waited piece; the local peer.
 //
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
 // to them, tracking peer state etc.
@@ -90,6 +90,7 @@ use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker, HaveNeededSelected},
     file_ops::FileOps,
     limits::Limits,
+    local_peer::{LOCAL_PEER, LocalPace, LocalPeer, is_local_peer},
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
@@ -200,6 +201,8 @@ pub struct TorrentStateLive {
 
     // The queue for peer manager to connect to them.
     peer_queue_tx: UnboundedSender<SocketAddr>,
+    // The local peer is to be connected (it does not queue with the others).
+    local_peer_queued: Notify,
 
     finished_notify: Notify,
     new_pieces_notify: Notify,
@@ -251,6 +254,17 @@ impl TorrentStateLive {
     #[cfg(test)]
     pub(crate) fn wait_piece_lock(&self, piece: ValidPieceIndex) {
         drop(self.per_piece_locks[piece.get() as usize].write());
+    }
+
+    /// The addresses PEX would tell of.
+    #[cfg(test)]
+    pub(crate) fn pex_peers(&self) -> Vec<SocketAddr> {
+        self.peers
+            .live_outgoing_peers
+            .read()
+            .iter()
+            .copied()
+            .collect()
     }
 
     #[cfg(test)]
@@ -335,6 +349,7 @@ impl TorrentStateLive {
             )),
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
+            local_peer_queued: Notify::new(),
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
@@ -384,6 +399,13 @@ impl TorrentStateLive {
             format!("[{}]peer_adder", state.shared.id),
             state.clone().task_peer_adder(peer_queue_rx),
         );
+
+        state.spawn(
+            debug_span!(parent: state.shared.span.clone(), "local_peer"),
+            format!("[{}]local_peer", state.shared.id),
+            state.clone().task_local_peer(),
+        );
+        state.on_local_peer_set();
 
         state.spawn(
             debug_span!(parent: state.shared.span.clone(), "upload_scheduler"),
@@ -533,6 +555,7 @@ impl TorrentStateLive {
             counters,
             first_message_received: AtomicBool::new(false),
             cancel_token: self.cancellation_token.child_token(),
+            local: None,
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
         let _token_guard = handler.cancel_token.clone().drop_guard();
@@ -578,9 +601,11 @@ impl TorrentStateLive {
     async fn task_manage_outgoing_peer(
         self: Arc<Self>,
         addr: SocketAddr,
-        permit: OwnedSemaphorePermit,
+        permit: Option<OwnedSemaphorePermit>,
+        local: Option<(Arc<dyn LocalPeer>, tokio::io::DuplexStream)>,
     ) -> crate::Result<()> {
         let state = self;
+        let (local, pipe) = local.unzip();
         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
         let counters = state
             .peers
@@ -597,6 +622,7 @@ impl TorrentStateLive {
             counters,
             first_message_received: AtomicBool::new(false),
             cancel_token: state.cancellation_token.child_token(),
+            local,
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
         let _token_guard = handler.cancel_token.clone().drop_guard();
@@ -622,7 +648,7 @@ impl TorrentStateLive {
         );
         let conn_manager = aframe!(
             peer_connection
-                .manage_peer_outgoing(rx, state.have_broadcast_tx.subscribe())
+                .manage_peer_outgoing_over(pipe, rx, state.have_broadcast_tx.subscribe())
                 .instrument(debug_span!("peer_connection"))
         );
 
@@ -706,9 +732,78 @@ impl TorrentStateLive {
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
-                aframe!(state.clone().task_manage_outgoing_peer(addr, permit)),
+                aframe!(
+                    state
+                        .clone()
+                        .task_manage_outgoing_peer(addr, Some(permit), None)
+                ),
             );
         }
+    }
+
+    /// The local peer was set or taken away, or the torrent just went live.
+    pub(crate) fn on_local_peer_set(&self) {
+        if self.shared.local_peer.read().is_none() {
+            self.peers.with_peer(LOCAL_PEER, |peer| {
+                let tx = match peer.get_state() {
+                    PeerState::Connecting(tx) => tx,
+                    PeerState::Live(live) => &live.tx,
+                    _ => return,
+                };
+                let _ = tx.send(WriterRequest::Disconnect(Ok(())));
+            });
+        } else if self.peers.queue_local_peer() {
+            self.local_peer_queued.notify_one();
+        }
+    }
+
+    /// Connects the local peer whenever it is queued: without a permit, so the limit of peers
+    /// neither keeps it out nor counts it, and past the proxy and the block and allow lists.
+    async fn task_local_peer(self: Arc<Self>) -> crate::Result<()> {
+        loop {
+            self.local_peer_queued.notified().await;
+            let queued = |p: &Peer| matches!(p.get_state(), PeerState::Queued);
+            if self.peers.with_peer(LOCAL_PEER, queued) != Some(true)
+                || self.metadata.info.info().private
+            {
+                continue;
+            }
+            if self.shared.options.disable_upload() && self.is_finished_and_no_active_streams() {
+                self.peers.mark_peer_not_needed(LOCAL_PEER);
+                continue;
+            }
+            let peer = self.shared.local_peer.read().clone();
+            let Some((peer, pipe)) = peer.and_then(|p| p.connect().map(|pipe| (p, pipe))) else {
+                debug!("the local peer does not connect now");
+                continue;
+            };
+            if let Err(e) = aframe!(self.clone().task_manage_outgoing_peer(
+                LOCAL_PEER,
+                None,
+                Some((peer, pipe))
+            ))
+            .await
+            {
+                debug!("local peer: {e:#}");
+            }
+            // Taken away and set again before that connection had ended.
+            let not_needed = |p: &Peer| matches!(p.get_state(), PeerState::NotNeeded);
+            if self.peers.with_peer(LOCAL_PEER, not_needed) == Some(true) && !self.is_finished() {
+                self.on_local_peer_set();
+            }
+        }
+    }
+
+    /// Have a queued peer connected.
+    fn queue_peer(&self, addr: SocketAddr) -> crate::Result<()> {
+        if is_local_peer(&addr) {
+            self.local_peer_queued.notify_one();
+            return Ok(());
+        }
+        self.peer_queue_tx
+            .send(addr)
+            .ok()
+            .ok_or(Error::TorrentIsNotLive)
     }
 
     pub fn torrent(&self) -> &ManagedTorrentShared {
@@ -778,15 +873,16 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn add_peer_if_not_seen(&self, addr: SocketAddr) -> crate::Result<bool> {
+        if is_local_peer(&addr) {
+            debug!(?addr, "refusing the local peer's address from outside");
+            return Ok(false);
+        }
         match self.peers.add_if_not_seen(addr) {
             Some(handle) => handle,
             None => return Ok(false),
         };
 
-        self.peer_queue_tx
-            .send(addr)
-            .ok()
-            .ok_or(Error::TorrentIsNotLive)?;
+        self.queue_peer(addr)?;
         Ok(true)
     }
 
@@ -964,7 +1060,7 @@ impl TorrentStateLive {
             .states
             .iter_mut()
             .filter_map(|mut p| p.value_mut().reconnect_not_needed_peer(&self.peers))
-            .map(|socket_addr| self.peer_queue_tx.send(socket_addr))
+            .map(|socket_addr| self.queue_peer(socket_addr))
             .take_while(|r| r.is_ok())
             .last();
     }
@@ -1095,6 +1191,9 @@ struct PeerHandler {
     cancel_token: CancellationToken,
 
     client_name_and_version: String,
+
+    // The peer in this process this is, if any.
+    local: Option<Arc<dyn LocalPeer>>,
 }
 
 impl PeerConnectionHandler for &'_ PeerHandler {
@@ -1466,11 +1565,7 @@ impl PeerHandler {
                         })
                         .unwrap_or(false);
                     if should_requeue {
-                        self.state
-                            .peer_queue_tx
-                            .send(handle)
-                            .ok()
-                            .ok_or(Error::TorrentIsNotLive)?;
+                        self.state.queue_peer(handle)?;
                     }
                     Ok::<_, Error>(())
                 },
@@ -1499,6 +1594,9 @@ impl PeerHandler {
             .iter_waited_pieces(&self.state.lengths)
             .collect();
 
+        let pace = self.local_pace();
+        let peer_avg_time = self.piece_time();
+
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
 
@@ -1516,9 +1614,13 @@ impl PeerHandler {
                     ..
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+                if let Some(p) = pace {
+                    let len = self.state.lengths.default_piece_length();
+                    pieces.declare_whole(self.addr, p.first(len), p.each(len));
+                }
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
-                    peer_avg_time: self.counters.average_piece_download_time(),
+                    peer_avg_time,
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
                     waited_pieces: &waited,
                     file_priorities,
@@ -1726,7 +1828,7 @@ impl PeerHandler {
             return Ok(None);
         }
         let has_it = |w: ValidPieceIndex| has.contains(&w);
-        let avg = self.counters.average_piece_download_time();
+        let avg = self.piece_time();
         if !self
             .state
             .lock_read("could_help")
@@ -2383,6 +2485,20 @@ impl PeerHandler {
             });
     }
 
+    /// What a local peer declares.
+    fn local_pace(&self) -> Option<LocalPace> {
+        let p = self.local.as_ref()?;
+        Some(p.pace().unwrap_or(LocalPace::UNKNOWN))
+    }
+
+    /// The peer's time for a piece: declared, else measured.
+    fn piece_time(&self) -> Option<Duration> {
+        match self.local_pace() {
+            Some(p) => Some(p.first(self.state.lengths.default_piece_length())),
+            None => self.counters.average_piece_download_time(),
+        }
+    }
+
     fn is_choked(&self) -> bool {
         self.lock_flow_control("is_choked").i_am_choked
     }
@@ -2402,6 +2518,13 @@ impl PeerHandler {
         if i_am_choked {
             return false;
         }
+        let request_window = match self.local_pace() {
+            Some(p) => p.request_window(
+                self.state.lengths.default_piece_length(),
+                self.state.lengths.default_chunks_per_piece(),
+            ),
+            None => request_window,
+        };
 
         self.requested_inflight_count()
             .is_some_and(|requested| requested < request_window)

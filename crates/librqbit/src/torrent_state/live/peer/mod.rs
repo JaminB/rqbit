@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: requests forgotten on choke; tests.
+// Modified by JaminB, 2026: requests forgotten on choke; tests; the local peer is not counted.
 
 pub mod stats;
 
@@ -16,6 +16,7 @@ use tokio::sync::{
 };
 use tracing::debug;
 
+use crate::local_peer::is_local_peer;
 use crate::peer_connection::WriterRequest;
 use crate::stream_connect::ConnectionKind;
 use crate::type_aliases::BF;
@@ -145,6 +146,9 @@ impl Peer {
     }
 
     pub fn destroy(self, counters: &PeerStates) {
+        if is_local_peer(&self.addr) {
+            return;
+        }
         for counter in [&counters.session_stats, &counters.stats] {
             counter.dec(&self.state);
         }
@@ -154,6 +158,10 @@ impl Peer {
     }
 
     pub fn set_state(&mut self, new: PeerState, counters: &PeerStates) -> PeerState {
+        // Counted nowhere, and not among the live peers PEX tells of.
+        if is_local_peer(&self.addr) {
+            return std::mem::replace(&mut self.state, new);
+        }
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
         }

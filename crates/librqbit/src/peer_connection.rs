@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: test hooks of the test seeders.
+// Modified by JaminB, 2026: test hooks of the test seeders; a peer over a pipe.
 
 use std::{
     net::SocketAddr,
@@ -33,6 +33,7 @@ use crate::{
     spawn_utils::BlockingSpawner,
     stream_connect::StreamConnector,
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite},
+    vectored_traits::AsyncReadVectoredIntoCompat,
 };
 
 pub trait PeerConnectionHandler {
@@ -214,6 +215,17 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
         have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
     ) -> Result<()> {
+        self.manage_peer_outgoing_over(None, outgoing_chan, have_broadcast)
+            .await
+    }
+
+    /// `pipe`: to a peer in this process, instead of connecting to its address.
+    pub async fn manage_peer_outgoing_over(
+        &self,
+        pipe: Option<tokio::io::DuplexStream>,
+        outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
+        have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
+    ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
         let rwtimeout = self
             .options
@@ -226,12 +238,24 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
-            "connecting",
-            connect_timeout,
-            self.connector.connect(self.addr),
-        )
-        .await?;
+        let (ckind, mut read, mut write): (_, BoxAsyncReadVectored, BoxAsyncWrite) = match pipe {
+            Some(pipe) => {
+                let (r, w) = tokio::io::split(pipe);
+                (
+                    ConnectionKind::Local,
+                    Box::new(r.into_vectored_compat()),
+                    Box::new(w),
+                )
+            }
+            None => {
+                with_timeout(
+                    "connecting",
+                    connect_timeout,
+                    self.connector.connect(self.addr),
+                )
+                .await?
+            }
+        };
 
         async move {
             self.handler.on_connected(now.elapsed());

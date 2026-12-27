@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: Cancel to every contributor of a completed piece.
+// Modified by JaminB, 2026: Cancel to every contributor of a completed piece; the local peer.
 
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
@@ -8,6 +8,8 @@ use parking_lot::RwLock;
 
 use crate::{
     Error,
+    local_peer::{LOCAL_PEER, is_local_peer},
+    stream_connect::ConnectionKind,
     torrent_state::utils::{TimedExistence, atomic_inc},
     type_aliases::{BF, PeerHandle},
 };
@@ -55,6 +57,23 @@ impl PeerStates {
             }
         }
     }
+
+    /// The local peer waits to be connected now, unless it is connected or connecting.
+    pub fn queue_local_peer(&self) -> bool {
+        let mut peer = self
+            .states
+            .entry(LOCAL_PEER)
+            .or_insert_with(|| Peer::new_with_outgoing_address(LOCAL_PEER));
+        match peer.get_state() {
+            PeerState::Queued => true,
+            PeerState::Dead | PeerState::NotNeeded => {
+                peer.set_state(PeerState::Queued, self);
+                true
+            }
+            PeerState::Connecting(_) | PeerState::Live(_) => false,
+        }
+    }
+
     pub fn with_peer<R>(&self, addr: PeerHandle, f: impl FnOnce(&Peer) -> R) -> Option<R> {
         self.states.get(&addr).map(|e| f(e.value()))
     }
@@ -87,6 +106,9 @@ impl PeerStates {
 
     pub fn drop_peer(&self, handle: PeerHandle) -> Option<Peer> {
         let p = self.states.remove(&handle).map(|r| r.1)?;
+        if is_local_peer(&handle) {
+            return Some(p);
+        }
         let s = p.get_state();
         self.stats.dec(s);
         self.session_stats.dec(s);
@@ -134,6 +156,9 @@ impl PeerStates {
             return;
         }
         live.seeder = seeder;
+        if matches!(live.connection_kind, ConnectionKind::Local) {
+            return;
+        }
         self.stats.seeder_flag_changed(seeder);
         self.session_stats.seeder_flag_changed(seeder);
     }
@@ -197,7 +222,6 @@ mod tests {
     use librqbit_core::hash_id::Id20;
 
     use super::*;
-    use crate::stream_connect::ConnectionKind;
 
     const TOTAL_PIECES: usize = 8;
 

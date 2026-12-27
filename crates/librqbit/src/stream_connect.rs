@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: the local peer.
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
@@ -20,6 +22,9 @@ pub enum ConnectionKind {
     Utp,
     #[serde(rename = "socks")]
     Socks,
+    /// A pipe to a [`crate::LocalPeer`].
+    #[serde(rename = "local")]
+    Local,
 }
 
 impl std::fmt::Display for ConnectionKind {
@@ -28,6 +33,7 @@ impl std::fmt::Display for ConnectionKind {
             ConnectionKind::Tcp => f.write_str("tcp"),
             ConnectionKind::Utp => f.write_str("uTP"),
             ConnectionKind::Socks => f.write_str("socks"),
+            ConnectionKind::Local => f.write_str("local"),
         }
     }
 }
@@ -165,7 +171,8 @@ impl StreamConnector {
 
     fn get_stat(&self, kind: ConnectionKind, is_v6: bool) -> &SingleStatAtomic {
         let stat = match kind {
-            ConnectionKind::Tcp => &self.stats.tcp,
+            // (A local peer is not connected to here.)
+            ConnectionKind::Tcp | ConnectionKind::Local => &self.stats.tcp,
             ConnectionKind::Utp => &self.stats.utp,
             ConnectionKind::Socks => &self.stats.socks,
         };

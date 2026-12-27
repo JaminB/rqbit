@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: exports InflightHolder and InflightWalker.
+// Modified by JaminB, 2026: exports InflightHolder and InflightWalker, LocalPeer.
 
 //!
 //! This crate provides everything necessary to download [torrents](https://en.wikipedia.org/wiki/BitTorrent).
@@ -62,6 +62,7 @@ pub mod http_api_types;
 mod ip_ranges;
 pub mod limits;
 mod listen;
+mod local_peer;
 mod merge_streams;
 mod peer_connection;
 mod peer_info_reader;
@@ -92,6 +93,7 @@ pub use create_torrent_file::{CreateTorrentOptions, CreateTorrentResult, create_
 pub use dht;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
+pub use local_peer::{LOCAL_PEER, LocalPace, LocalPeer};
 pub use peer_connection::PeerConnectionOptions;
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
