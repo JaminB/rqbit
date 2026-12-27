@@ -123,7 +123,8 @@ fn b1_hash_ok_drops_an_inflight_entry() {
     }
     t.take_inflight(p0).unwrap();
     // Simulate a stray reservation of the piece while it was hashed.
-    t.inflight.insert(p0, InflightPiece::new(peer(2)));
+    t.inflight
+        .insert(p0, InflightPiece::new(peer(2), Writes::default()));
     t.rewalk.insert(p0);
     t.mark_piece_hash_ok(p0);
     assert!(t.get_inflight(p0).is_none());

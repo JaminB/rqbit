@@ -440,12 +440,13 @@ impl Film {
         strangers: Vec<SocketAddr>,
         o: SessionOptions,
     ) -> anyhow::Result<Client> {
-        self.client_on(false, torrent, strangers, o).await
+        self.client_on(Some(Memory::default()), torrent, strangers, o)
+            .await
     }
 
     async fn client_on(
         &self,
-        on_disk: bool,
+        memory: Option<Memory>,
         torrent: Vec<u8>,
         strangers: Vec<SocketAddr>,
         o: SessionOptions,
@@ -466,7 +467,7 @@ impl Film {
                 Some(AddTorrentOptions {
                     initial_peers: Some(strangers),
                     // Not the disk, which may take seconds for a read: these tests time the swarm.
-                    storage_factory: (!on_disk).then(|| Memory::default().boxed()),
+                    storage_factory: memory.map(|m| m.boxed()),
                     peer_opts: Some(PeerConnectionOptions {
                         max_request_window: Some(WINDOW),
                         ..Default::default()
@@ -486,9 +487,9 @@ impl Film {
     }
 }
 
-/// The one file of the film in memory.
+/// The one file of the film in memory. The write with this number (from 1; 0: none) takes 5 s.
 #[derive(Default, Clone)]
-struct Memory(Arc<Mutex<Vec<u8>>>);
+struct Memory(Arc<Mutex<Vec<u8>>>, Arc<AtomicU32>);
 
 impl StorageFactory for Memory {
     type Storage = Memory;
@@ -523,6 +524,10 @@ impl TorrentStorage for Memory {
     }
 
     fn pwrite_all(&self, _: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        let left = |n: u32| n.checked_sub(1);
+        if self.1.fetch_update(SeqCst, SeqCst, left) == Ok(1) {
+            std::thread::sleep(Duration::from_secs(5));
+        }
         let (from, mut d) = (offset as usize, self.0.lock().unwrap());
         let end = d.len().max(from + buf.len());
         d.resize(end, 0);
@@ -1143,6 +1148,63 @@ async fn a_slow_lender_comes_to_the_play_head_when_strangers_stop() -> anyhow::R
     Ok(())
 }
 
+/// The disk takes 5 s for a chunk of the piece the reader waits on: the lender has brought it, so
+/// the stranger that has it too is not asked. Asked it is when the lender itself goes silent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_disk_is_not_a_silent_lender() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(4 * KIB, KIB).await?;
+    for slow_disk in [true, false] {
+        // 64 chunks a piece: the fifth of piece 1.
+        let memory = Memory::default();
+        memory.1.store(if slow_disk { 69 } else { 0 }, SeqCst);
+        let c = film
+            .client_on(
+                Some(memory),
+                film.torrent.clone(),
+                vec![],
+                Default::default(),
+            )
+            .await?;
+        // 0.5 s a piece, so late after 1.5 s.
+        let seed = film.seed(lends(2 * KIB, 2));
+        c.t.set_local_peer(Some(lender(&seed)))?;
+        let chunks = if slow_disk { 69 } else { 64 };
+        timeout(Duration::from_secs(10), async {
+            while c.fetched().map_or(0, |f| f.0) < chunks * 16 * KIB as u64 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        if !slow_disk {
+            seed.set(State::Silent);
+        }
+        let stranger = film.seed(Is {
+            holds: |p| p == 1,
+            ..is(2 * KIB, 0)
+        });
+        let live = c.t.live().context("not live")?;
+        ensure!(live.add_peer_if_not_seen(stranger.listen().await?)?);
+        let mut stream = c.t.clone().stream(0).await?;
+        stream
+            .seek(std::io::SeekFrom::Start(film.piece as u64))
+            .await?;
+        let mut buf = vec![0u8; film.piece];
+        timeout(Duration::from_secs(9), stream.read_exact(&mut buf)).await??;
+        ensure!(buf[..] == film.data[film.piece..2 * film.piece]);
+        let (lent, all) = c.fetched()?;
+        ensure!(stranger.conns.load(SeqCst) > 0, "it never connected");
+        ensure!((all == lent) == slow_disk, "{} of the stranger", all - lent);
+        if slow_disk {
+            c.completed(20).await?;
+            // The lender did not rest (10 s), and nothing came twice.
+            ensure!(c.fetched()? == (film.data.len() as u64, film.data.len() as u64));
+        }
+        c.session.stop().await;
+    }
+    Ok(())
+}
+
 /// It is in no count, in no PEX message, under no limit, and cannot be named from outside.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lender_counts_as_no_peer() -> anyhow::Result<()> {
@@ -1256,7 +1318,7 @@ async fn a_film_from_both_is_right_on_the_disk() -> anyhow::Result<()> {
     let stranger = film.seed(is(KIB, 5));
     let addrs = vec![stranger.listen().await?];
     let c = film
-        .client_on(true, film.torrent.clone(), addrs, Default::default())
+        .client_on(None, film.torrent.clone(), addrs, Default::default())
         .await?;
     let seed = film.seed(lends(KIB, 5));
     c.t.set_local_peer(Some(lender(&seed)))?;

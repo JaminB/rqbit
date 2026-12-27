@@ -104,6 +104,9 @@ fn pass(t: &mut PieceTracker, d: Duration) {
             *r -= d;
         }
     }
+    for w in t.writes.0.lock().values_mut() {
+        *w -= d;
+    }
     t.strangers.since -= d;
     if let Some(l) = &mut t.strangers.last {
         *l -= d;
@@ -478,6 +481,66 @@ fn a_lender_does_not_return_to_what_it_left() {
         matches!(r, AcquireResult::Helping(x) if x.get() == 1),
         "{r:?}"
     );
+}
+
+/// The disk takes 5 s for one chunk of a peer. It is not idle, nobody takes over or helps, a lender
+/// does not rest, and none of it is in its times. A peer that is silent as long loses its piece.
+#[test]
+fn a_slow_write_is_not_the_peers_silence() {
+    for writing in [true, false] {
+        let (mut t, fi) = tracker(2);
+        fast(&mut t);
+        acq(&mut t, &fi, LENDER, &[], None);
+        ask(&mut t, 0, LENDER);
+        acq(&mut t, &fi, peer(1), &[], None);
+        ask(&mut t, 1, peer(1));
+        pass(&mut t, 640 * MS);
+        bring(&mut t, 1, 0..32, peer(1)); // 20 ms a chunk
+        let w = writing.then(|| [t.writes.begin(LENDER), t.writes.begin(peer(1))]);
+        pass(&mut t, 5_000 * MS);
+        let idle = |t: &PieceTracker, i| t.get_inflight(p(t, i)).unwrap().owner_idle();
+        assert_eq!([idle(&t, 0), idle(&t, 1)], [!writing; 2]);
+        assert_eq!(t.unfit(LENDER), !writing);
+        // Another stranger: the lender's piece waited on, then none.
+        for (waited, avg) in [(&[0][..], None), (&[][..], Some(300 * MS))] {
+            let r = acq(&mut t, &fi, peer(2), waited, avg);
+            assert_eq!(matches!(r, AcquireResult::NoneAvailable), writing, "{r:?}");
+        }
+        let Some([lender, stranger]) = w else {
+            continue;
+        };
+        for (who, w) in [(LENDER, &lender), (peer(1), &stranger)] {
+            let d = w.slow().unwrap();
+            assert!(d >= 5_000 * MS);
+            t.written_slowly(who, d);
+        }
+        drop((lender, stranger));
+        assert!(!idle(&t, 0) && !idle(&t, 1) && !t.unfit(LENDER));
+        assert!(t.whole[&LENDER].rest_until.is_none());
+        let pace = t.get_inflight(p(&t, 1)).unwrap().pace_of(peer(1)).unwrap();
+        assert!(pace < 30 * MS, "{pace:?}");
+        bring(&mut t, 1, 32..N, peer(1));
+        let took = t.take_inflight(p(&t, 1)).unwrap().elapsed;
+        assert!(took < 1_000 * MS, "{took:?}");
+        // From now on silence is silence.
+        pass(&mut t, 5_000 * MS);
+        assert!(idle(&t, 0));
+    }
+}
+
+/// A slow lender does not take the disk's stall for the strangers' silence.
+#[test]
+fn a_slow_lender_stays_out_while_the_disk_hangs() {
+    let (mut t, fi) = tracker(64);
+    slow(&mut t);
+    strangers_bring(&mut t, &fi, 40);
+    let w = t.writes.begin(peer(1));
+    pass(&mut t, 5_000 * MS);
+    let r = acq(&mut t, &fi, LENDER, &[1], None);
+    assert!(matches!(r, AcquireResult::NoneAvailable), "{r:?}");
+    drop(w);
+    let r = acq(&mut t, &fi, LENDER, &[1], None);
+    assert!(matches!(r, AcquireResult::Reserved(_)), "{r:?}");
 }
 
 /// A fast lender is always near.

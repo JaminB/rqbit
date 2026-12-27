@@ -13,11 +13,13 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use buffers::ByteBuf;
 use librqbit_core::lengths::ValidPieceIndex;
+use parking_lot::Mutex;
 use peer_binary_protocol::Piece;
 
 use crate::{
@@ -80,6 +82,60 @@ struct WholePeer {
     /// It brought something once: until then the times it declares hold nobody back.
     proven: bool,
     rest_until: Option<Instant>,
+}
+
+/// A write that took less is not looked at: nothing here is judged that finely.
+const SLOW_WRITE: Duration = Duration::from_millis(10);
+
+/// The peers whose chunk came and is being written. Nothing more is read from such a peer, nor
+/// asked of it, till that is done: however long the disk takes, it is not idle, and the time is not
+/// its own. Has its own lock, taken last and held for a lookup only, so a chunk needs no other.
+#[derive(Debug, Clone, Default)]
+pub struct Writes(Arc<Mutex<HashMap<PeerHandle, Instant>>>);
+
+/// See [`Writes::begin`].
+pub struct Writing {
+    writes: Writes,
+    peer: PeerHandle,
+}
+
+impl Writes {
+    /// A chunk of `peer` came. Till the returned value is dropped it is being written.
+    pub fn begin(&self, peer: PeerHandle) -> Writing {
+        self.0.lock().insert(peer, Instant::now());
+        Writing {
+            writes: self.clone(),
+            peer,
+        }
+    }
+
+    /// For how long the chunk of `peer` is being written. None: there is none.
+    fn since(&self, peer: PeerHandle) -> Option<Duration> {
+        self.0.lock().get(&peer).map(|t| t.elapsed())
+    }
+
+    /// The same, 0 if there is none.
+    fn time(&self, peer: PeerHandle) -> Duration {
+        self.since(peer).unwrap_or_default()
+    }
+
+    /// A peer that `which` accepts waits for the disk longer than [`PACE_HORIZON`].
+    fn hang(&self, which: impl Fn(&PeerHandle) -> bool) -> bool {
+        (self.0.lock().iter()).any(|(p, t)| t.elapsed() > PACE_HORIZON && which(p))
+    }
+}
+
+impl Writing {
+    /// How long it took, if that is worth telling [`PieceTracker::written_slowly`].
+    pub fn slow(&self) -> Option<Duration> {
+        self.writes.since(self.peer).filter(|d| *d >= SLOW_WRITE)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.writes.0.lock().remove(&self.peer);
+    }
 }
 
 /// Chunks a second over the last seconds.
@@ -181,10 +237,10 @@ pub fn walk_index(n: usize, k: usize, helper: Option<usize>) -> usize {
     }
 }
 
-/// Time per chunk since `base` (None before 2 chunks).
-fn pace((since, from): (Instant, u32), delivered: u32) -> Option<Duration> {
+/// Time per chunk since `base` (None before 2 chunks), without the last `writing`.
+fn pace((since, from): (Instant, u32), delivered: u32, writing: Duration) -> Option<Duration> {
     let n = delivered.saturating_sub(from);
-    (n >= 2).then(|| since.elapsed() / n)
+    (n >= 2).then(|| since.elapsed().saturating_sub(writing) / n)
 }
 
 impl Contributor {
@@ -254,6 +310,8 @@ pub struct InflightPiece {
     owner_since: Instant,
     /// The owner sends whole pieces: when this one.
     expected: Option<Expected>,
+    /// The tracker's.
+    writes: Writes,
 }
 
 /// A chunk of a waited piece whose asker delivers but would reach it only after this long (at its
@@ -261,9 +319,10 @@ pub struct InflightPiece {
 pub const PACE_HORIZON: Duration = Duration::from_secs(1);
 
 impl InflightPiece {
-    fn new(peer: PeerHandle) -> Self {
+    fn new(peer: PeerHandle, writes: Writes) -> Self {
         Self {
             peer,
+            writes,
             started: Instant::now(),
             in_flight_since: Instant::now(),
             contributors: Vec::new(),
@@ -287,12 +346,12 @@ impl InflightPiece {
             .contributors
             .iter()
             .filter(|c| c.walking || self.undelivered(c.peer))
-            .map(|c| c.expected);
-        std::iter::once(self.expected)
+            .map(|c| (c.peer, c.expected));
+        std::iter::once((self.peer, self.expected))
             .chain(helpers)
-            .flatten()
-            .filter(|e| Instant::now() < e.late)
-            .map(|e| e.eta.saturating_duration_since(Instant::now()))
+            .filter_map(|(p, e)| Some((Instant::now() - self.writes.time(p), e?)))
+            .filter(|(now, e)| *now < e.late)
+            .map(|(now, e)| e.eta.saturating_duration_since(now))
             .min()
     }
 
@@ -307,27 +366,61 @@ impl InflightPiece {
         };
         expected.is_some()
             && !awaited(expected)
+            && self.writes.since(peer).is_none()
             && delivered == 0
             && self.requests.contains_key(&peer)
     }
 
     /// Time per chunk of the owner, or of a contributor's current walk, so far.
     fn pace_of(&self, peer: PeerHandle) -> Option<Duration> {
+        let writing = self.writes.time(peer);
         if peer == self.peer {
-            return pace(self.owner_pace_base, self.owner_delivered);
+            return pace(self.owner_pace_base, self.owner_delivered, writing);
         }
         let c = self.contributors.iter().find(|c| c.peer == peer)?;
-        pace(c.pace_base, c.delivered)
+        pace(c.pace_base, c.delivered, writing)
     }
 
     /// Nobody wrote a chunk of the piece, or started a walk on it, for [`HELPER_IDLE`].
     fn quiet(&self) -> bool {
-        self.owner_idle() && self.contributors.iter().all(|c| c.idle())
+        self.owner_idle() && self.contributors.iter().all(|c| self.is_idle(c))
     }
 
     /// The owner wrote nothing of this piece for [`HELPER_IDLE`].
     pub fn owner_idle(&self) -> bool {
-        self.owner_last_chunk_at.elapsed() > HELPER_IDLE && !awaited(self.expected)
+        self.owner_last_chunk_at.elapsed() > HELPER_IDLE
+            && !awaited(self.expected)
+            && self.writes.since(self.peer).is_none()
+    }
+
+    fn is_idle(&self, c: &Contributor) -> bool {
+        c.idle() && self.writes.since(c.peer).is_none()
+    }
+
+    /// The disk held up a chunk of `peer` for `d`: its clocks stood still.
+    fn stood_still(&mut self, peer: PeerHandle, d: Duration) {
+        let now = Instant::now();
+        let on = |t: &mut Instant| *t = (*t + d).min(now);
+        let later = |e: &mut Option<Expected>| {
+            if let Some(e) = e {
+                for t in [&mut e.eta, &mut e.late, &mut e.due] {
+                    *t += d;
+                }
+            }
+        };
+        if self.peer == peer {
+            on(&mut self.started);
+            on(&mut self.owner_last_chunk_at);
+            on(&mut self.owner_pace_base.0);
+            on(&mut self.owner_since);
+            later(&mut self.expected);
+        } else if let Some(c) = self.contributors.iter_mut().find(|c| c.peer == peer) {
+            on(&mut c.last_chunk_at);
+            on(&mut c.delivered_at);
+            on(&mut c.pace_base.0);
+            on(&mut c.joined);
+            later(&mut c.expected);
+        }
     }
 
     /// Hand the piece to a new owner (steal or promotion), which helped with it since `since` and
@@ -468,7 +561,10 @@ impl InflightPiece {
             return !self.owner_idle();
         }
         self.contributors.iter().any(|c| {
-            c.peer == peer && (c.delivered_at.elapsed() <= HELPER_IDLE || awaited(c.expected))
+            c.peer == peer
+                && (c.delivered_at.elapsed() <= HELPER_IDLE
+                    || awaited(c.expected)
+                    || self.writes.since(peer).is_some())
         })
     }
 
@@ -498,7 +594,7 @@ impl InflightPiece {
         self.contributors
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.idle() && self.holds_slot(c))
+            .filter(|(_, c)| self.is_idle(c) && self.holds_slot(c))
             .min_by_key(|(_, c)| c.last_chunk_at)
             .map(|(i, _)| i)
     }
@@ -513,7 +609,7 @@ impl InflightPiece {
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| self.holds_slot(c))
-                .filter_map(|(i, c)| Some((i, pace(c.pace_base, c.delivered)? * chunks)))
+                .filter_map(|(i, c)| Some((i, self.pace_of(c.peer)? * chunks)))
                 .filter(|(_, t)| *t >= least)
                 .max_by_key(|(_, t)| *t)
                 .map(|(i, _)| i)
@@ -613,6 +709,7 @@ pub struct PieceTracker {
     whole: HashMap<PeerHandle, WholePeer>,
     /// What the other peers bring.
     strangers: ChunkRate,
+    writes: Writes,
 }
 
 impl PieceTracker {
@@ -628,6 +725,26 @@ impl PieceTracker {
             hashing: HashSet::new(),
             whole: HashMap::new(),
             strangers: ChunkRate::new(),
+            writes: Writes::default(),
+        }
+    }
+
+    // === SLOW DISKS ===
+
+    /// Where to note that a peer's chunk came, before it is written.
+    pub fn writes(&self) -> Writes {
+        self.writes.clone()
+    }
+
+    /// Writing a chunk of `peer`, and checking the piece if it was the last, took `d`: none of its
+    /// time. Told after the write, while it still counts as being written.
+    pub fn written_slowly(&mut self, peer: PeerHandle, d: Duration) {
+        for info in self.inflight.values_mut() {
+            info.stood_still(peer, d);
+        }
+        if d > PACE_HORIZON && !self.whole.contains_key(&peer) {
+            // The rate of those seconds was the disk's.
+            self.strangers = ChunkRate::new();
         }
     }
 
@@ -715,6 +832,10 @@ impl PieceTracker {
         let Some(w) = self.whole.get(&peer).filter(|w| w.first > HELPER_IDLE) else {
             return false;
         };
+        // They bring more than the disk takes.
+        if self.writes.hang(|p| !self.whole.contains_key(p)) {
+            return true;
+        }
         if self.strangers.last.is_none() {
             // Nothing measured yet: those that just started on a piece may well deliver.
             return self.inflight.values().any(|i| {
@@ -993,7 +1114,8 @@ impl PieceTracker {
         self.chunks.forget_chunks(piece);
         self.chunks.reserve_needed_piece(piece);
         self.rewalk.remove(&piece);
-        self.inflight.insert(piece, InflightPiece::new(peer));
+        self.inflight
+            .insert(piece, InflightPiece::new(peer, self.writes.clone()));
         self.expect(piece, peer);
         AcquireResult::Reserved(piece)
     }
@@ -1020,7 +1142,11 @@ impl PieceTracker {
             .filter(|(_, info)| info.peer != req.peer)
             .filter(|(p, _)| (req.peer_has_piece)(**p))
             .filter(|(_, info)| info.whole_left().is_none_or(|left| left > my_avg))
-            .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
+            .map(|(p, info)| {
+                let took = info.started.elapsed();
+                let own = took.saturating_sub(self.writes.time(info.peer));
+                (*p, info.peer, own)
+            })
             .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
             .max_by_key(|(_, _, elapsed)| *elapsed)?;
 
@@ -1177,13 +1303,14 @@ impl PieceTracker {
         let mut contributors: Vec<PeerHandle> =
             inflight.contributors.iter().map(|c| c.peer).collect();
         contributors.insert(0, inflight.peer);
+        let writing = self.writes.time(inflight.peer);
         Some(TakenPiece {
-            elapsed: inflight.started.elapsed(),
+            elapsed: inflight.started.elapsed().saturating_sub(writing),
             owner_piece_time: inflight
                 .pace_of(inflight.peer)
                 .map(|p| p * self.chunks.get_lengths().chunks_per_piece(piece))
                 // Chunks asked long ago may land together: a pace of a few such says nothing.
-                .map(|t| t.max(inflight.owner_since.elapsed())),
+                .map(|t| t.max(inflight.owner_since.elapsed().saturating_sub(writing))),
             contributors,
             shared: inflight.shared,
         })

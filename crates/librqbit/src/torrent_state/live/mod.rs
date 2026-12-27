@@ -95,7 +95,7 @@ use crate::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
     piece_tracker::{
-        AcquireRequest, AcquireResult, PieceTracker, TakenPiece, WantChunk, walk_index,
+        AcquireRequest, AcquireResult, PieceTracker, TakenPiece, WantChunk, Writes, walk_index,
     },
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
@@ -188,6 +188,8 @@ pub struct TorrentStateLive {
     pub(crate) shared: Arc<ManagedTorrentShared>,
     metadata: Arc<TorrentMetadata>,
     _locked: RwLock<TorrentStateLocked>,
+    /// The piece tracker's.
+    writes: Writes,
 
     pub(crate) files: FileStorage,
 
@@ -323,7 +325,9 @@ impl TorrentStateLive {
         )>();
         let ratelimits = Limits::new(paused.shared.options.ratelimits);
 
+        let pieces = PieceTracker::new(paused.chunk_tracker);
         let state = Arc::new(TorrentStateLive {
+            writes: pieces.writes(),
             shared: paused.shared.clone(),
             metadata: paused.metadata.clone(),
             peers: PeerStates {
@@ -333,7 +337,7 @@ impl TorrentStateLive {
                 live_outgoing_peers: Default::default(),
             },
             _locked: RwLock::new(TorrentStateLocked {
-                pieces: Some(PieceTracker::new(paused.chunk_tracker)),
+                pieces: Some(pieces),
                 file_priorities,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
@@ -2458,16 +2462,23 @@ impl PeerHandler {
             Ok(())
         }
 
-        self.state
+        // From here, not from the write: it may wait for others' writes first.
+        let writing = self.state.writes.begin(self.addr);
+        let r = self
+            .state
             .shared
             .spawner
             .block_in_place_with_semaphore(|| {
                 write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
             })
             .await
-            .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
-
-        Ok(())
+            .with_context(|| format!("error processing received chunk {chunk_info:?}"));
+        if let Some(d) = writing.slow()
+            && let Ok(pieces) = self.state.lock_write("written_slowly").get_pieces_mut()
+        {
+            pieces.written_slowly(self.addr, d);
+        }
+        r
     }
 
     fn send_metadata_piece(&self, piece_id: u32) -> anyhow::Result<()> {
