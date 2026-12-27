@@ -355,6 +355,23 @@ fn a_piece_for_one_is_weighed_against_one() {
     assert_eq!(owns(&t, 0), Some(peer(1)));
 }
 
+/// A lender that helps a stalled stranger keeps no others out who together are sooner.
+#[test]
+fn a_helping_lender_keeps_nobody_out() {
+    let (mut t, fi) = tracker(64);
+    t.declare_whole(LENDER, 3_000 * MS, 3_000 * MS);
+    proven(&mut t);
+    acq(&mut t, &fi, peer(1), &[], None);
+    ask(&mut t, 0, peer(1));
+    pass(&mut t, 3_100 * MS);
+    let r = acq(&mut t, &fi, LENDER, &[0], None);
+    assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
+    ask(&mut t, 0, LENDER);
+    (0..90).for_each(|_| t.strangers.add());
+    let r = acq(&mut t, &fi, peer(2), &[0], Some(4_000 * MS));
+    assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
+}
+
 /// Beside strangers that deliver it proves itself on the last piece in line, one at a time, and
 /// helps with none; then it comes to the front. Alone it starts there. Gone, it begins anew.
 #[test]

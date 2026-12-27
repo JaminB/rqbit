@@ -965,10 +965,14 @@ impl PieceTracker {
         let Some(left) = info.whole_left() else {
             return true;
         };
+        let missing = self.missing(piece, info);
+        if !self.no_share.contains(&piece) && self.strangers_bring(missing) < left.as_secs_f64() {
+            return true;
+        }
         match avg {
             Some(avg) => {
                 let n = self.chunks.get_lengths().chunks_per_piece(piece).max(1);
-                avg * self.missing(piece, info) / n < left
+                avg * missing / n < left
             }
             None => left > HELPER_IDLE,
         }
