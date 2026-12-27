@@ -432,6 +432,17 @@ fn a_lender_that_never_brought_anything_is_helped_at_once() {
         Some(peer(1)),
         "an ordinary peer walks it again later"
     );
+    // Others bring it after its time: it gets no other piece for a while.
+    ask(&mut t, 0, peer(1));
+    pass(&mut t, 100 * MS);
+    bring(&mut t, 0, 0..N, peer(1));
+    t.take_inflight(zero);
+    t.mark_piece_hash_ok(zero);
+    let r = acq(&mut t, &fi, LENDER, &[], None);
+    assert!(matches!(r, AcquireResult::NoneAvailable), "{r:?}");
+    pass(&mut t, 10_000 * MS);
+    let r = acq(&mut t, &fi, LENDER, &[], None);
+    assert!(matches!(r, AcquireResult::Reserved(_)), "{r:?}");
 }
 
 /// The pieces a lender leaves for a waited one are given back: the next waited piece comes before

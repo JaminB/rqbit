@@ -585,6 +585,8 @@ struct Run {
     longest: f64,
     /// Pieces fetched beyond the film, by all; and those of the lender that were not used.
     wasted: f64,
+    /// Of these, not duplicates: brought, then given up with their piece (its peer went, say).
+    dropped: f64,
     unused: f64,
     share: f64,
     /// When the whole film was here.
@@ -633,12 +635,13 @@ async fn play(
         println!("  the lender was asked {:?}", l.asked());
     }
     let (of_lender, fetched) = c.fetched()?;
-    let used = c.bytes(|c| c.accepted_bytes)?.0;
+    let (used, accepted) = c.bytes(|c| c.accepted_bytes)?;
     c.completed(120).await?;
     let run = Run {
         first,
         longest,
         wasted: fetched.saturating_sub(len) as f64 / film.piece as f64,
+        dropped: accepted.saturating_sub(len) as f64 / film.piece as f64,
         unused: (of_lender - used) as f64 / film.piece as f64,
         share: of_lender as f64 / fetched as f64,
         whole,
@@ -944,6 +947,7 @@ async fn table() -> anyhow::Result<()> {
         }
         check("longest", |r| r.longest, r.waits.1.max(0.1), r.waits.2);
         check("wasted", |r| r.wasted, r.wasted.0 + 0.01, r.wasted.1);
+        check("dropped of these", |r| r.dropped, f64::INFINITY, false);
         check("unused", |r| r.unused, 2.0, false);
         check("share", |r| r.share, r.share.1, false);
         check("less share", |r| -r.share, -r.share.0, false);
@@ -1116,14 +1120,18 @@ async fn a_slow_lender_comes_to_the_play_head_when_strangers_stop() -> anyhow::R
             lent = Some(seed);
         }
         if at == 50 {
-            let asked = lent.as_ref().context("no lender")?.asked();
-            ensure!(asked.is_empty(), "it was not needed: {asked:?}");
             strangers.iter().for_each(|s| s.set(State::Silent));
         }
         let t = Instant::now();
+        let had = lent.as_ref().map_or(0, |l| l.asked().len());
         timeout(Duration::from_secs(60), stream.read_exact(&mut buf))
             .await
             .with_context(|| format!("piece {at} never came"))??;
+        // While the strangers bring the film it is asked only the piece the reader waits on.
+        if let Some(l) = lent.as_ref().filter(|_| at < 50) {
+            let asked = l.asked()[had..].to_vec();
+            ensure!(asked.iter().all(|p| *p == at), "{asked:?} while at {at}");
+        }
         at += 1;
         if at > 50 && t.elapsed() > Duration::from_millis(500) {
             waits.push(t.elapsed().as_secs_f64());

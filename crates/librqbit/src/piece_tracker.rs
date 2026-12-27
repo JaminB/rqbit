@@ -661,13 +661,21 @@ impl PieceTracker {
             return;
         };
         let now = Instant::now();
+        // One that never brought anything gets no extra time, and rests if others were faster than
+        // that: else it would be given the next piece, and the next.
+        let proven = self.whole.get(&peer).is_some_and(|w| w.proven);
+        let (late, due) = if proven {
+            (
+                (t + PACE_HORIZON).max(t * 3 / 2),
+                HELPER_IDLE.max(t * 3 / 2),
+            )
+        } else {
+            (Duration::ZERO, t * 3 / 2)
+        };
         let e = Some(Expected {
             eta: now + t,
-            late: match self.whole.get(&peer) {
-                Some(w) if w.proven => now + (t + PACE_HORIZON).max(t * 3 / 2),
-                _ => now,
-            },
-            due: now + HELPER_IDLE.max(t * 3 / 2),
+            late: now + late,
+            due: now + due,
         });
         if info.peer == peer {
             info.expected = e;
