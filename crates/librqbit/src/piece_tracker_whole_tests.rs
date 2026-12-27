@@ -368,6 +368,42 @@ fn a_helping_lender_keeps_nobody_out() {
     assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
 }
 
+/// Piece 0 of a silent stranger, which the lender now helps with. It says it needs a second.
+fn lender_helps(t: &mut PieceTracker, fi: &FileInfos) {
+    t.declare_whole(LENDER, 1_000 * MS, 1_000 * MS);
+    acq(t, fi, peer(1), &[], None);
+    ask(t, 0, peer(1));
+    pass(t, 3_100 * MS);
+    let r = acq(t, fi, LENDER, &[0], None);
+    assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
+    assert_eq!(ask(t, 0, LENDER), N as usize);
+}
+
+/// Late with a piece it helps with, a lender keeps slower strangers out no longer.
+#[test]
+fn a_helping_lender_that_is_late_is_helped() {
+    let (mut t, fi) = tracker(64);
+    lender_helps(&mut t, &fi);
+    proven(&mut t);
+    t.expect(p(&t, 0), LENDER);
+    pass(&mut t, 1_900 * MS);
+    let r = acq(&mut t, &fi, peer(2), &[0], Some(4_000 * MS));
+    assert!(matches!(r, AcquireResult::Reserved(_)), "{r:?}");
+    pass(&mut t, 200 * MS);
+    let r = acq(&mut t, &fi, peer(2), &[0], Some(4_000 * MS));
+    assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
+}
+
+/// One that never brought a piece keeps nobody out, and what it was asked is shared out.
+#[test]
+fn a_new_lender_that_helps_is_helped_at_once() {
+    let (mut t, fi) = tracker(64);
+    lender_helps(&mut t, &fi);
+    let r = acq(&mut t, &fi, peer(2), &[0], Some(4_000 * MS));
+    assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
+    assert_eq!(ask(&mut t, 0, peer(2)), N as usize);
+}
+
 /// A lender's piece that lapsed is taken in its turn, not before what is queued ahead of it.
 #[test]
 fn a_lapsed_piece_is_not_stolen_out_of_turn() {

@@ -1685,31 +1685,34 @@ impl LocalPeer for Nosy {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lender_is_asked_for_its_pace_under_no_lock() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
-    let film = Film::new(2 * KIB, 256).await?;
-    let stranger = film.seed(Is {
-        holds: |p| p == 2,
-        ..is(32, 0)
-    });
-    let addr = stranger.listen().await?;
-    let c = film
-        .client(film.torrent.clone(), vec![addr], Default::default())
-        .await?;
-    let on_it = || (c.t.inflight_holder(2)).is_some_and(|h| h.owner_delivered > 1);
-    wait_for("the stranger is on it", 10, on_it).await?;
-    let seed = film.seed(lends(KIB, 2));
-    let nosy = Arc::new(Nosy(
-        Lender(seed.clone(), Instant::now()),
-        Default::default(),
-        Default::default(),
-    ));
-    let _ = nosy.1.set(Arc::downgrade(&c.t));
-    c.t.set_local_peer(Some(nosy.clone()))?;
-    let mut stream = c.t.clone().stream(0).await?;
-    let mut read = vec![];
-    timeout(Duration::from_secs(30), stream.read_to_end(&mut read)).await??;
-    ensure!(seed.asked().contains(&2), "it did not help");
-    let locked = nosy.2.load(SeqCst);
-    ensure!(locked == 0, "{locked} times under a lock");
+    // Three pieces: it is idle when the last is waited for. Eight: it leaves another for that one.
+    for kib in [768, 2 * KIB] {
+        let film = Film::new(kib, 256).await?;
+        let stranger = film.seed(Is {
+            holds: |p| p == 2,
+            ..is(32, 0)
+        });
+        let addr = stranger.listen().await?;
+        let c = film
+            .client(film.torrent.clone(), vec![addr], Default::default())
+            .await?;
+        let on_it = || (c.t.inflight_holder(2)).is_some_and(|h| h.owner_delivered > 1);
+        wait_for("the stranger is on it", 10, on_it).await?;
+        let seed = film.seed(lends(KIB, 2));
+        let nosy = Arc::new(Nosy(
+            Lender(seed.clone(), Instant::now()),
+            Default::default(),
+            Default::default(),
+        ));
+        let _ = nosy.1.set(Arc::downgrade(&c.t));
+        c.t.set_local_peer(Some(nosy.clone()))?;
+        let mut stream = c.t.clone().stream(0).await?;
+        let mut read = vec![];
+        timeout(Duration::from_secs(30), stream.read_to_end(&mut read)).await??;
+        ensure!(seed.asked().contains(&2), "it did not help");
+        let locked = nosy.2.load(SeqCst);
+        ensure!(locked == 0, "{locked} times under a lock");
+    }
     Ok(())
 }
 
