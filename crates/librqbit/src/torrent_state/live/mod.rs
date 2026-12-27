@@ -2025,11 +2025,12 @@ impl PeerHandler {
                         length: chunk.size,
                     };
 
-                    if self.local.is_some() && !helping {
-                        if let Some(w) = aframe!(self.wait_for_slot_or_reader(next)).await? {
-                            switch_to = Some(w);
-                            break 'piece;
-                        }
+                    if self.local.is_some()
+                        && !helping
+                        && let Some(w) = aframe!(self.wait_for_slot_or_reader(next)).await?
+                    {
+                        switch_to = Some(w);
+                        break 'piece;
                     }
                     aframe!(self.wait_for_request_slot()).await;
 
