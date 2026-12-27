@@ -1106,6 +1106,8 @@ async fn a_waited_piece_does_not_queue_behind_cancelled_ones() -> anyhow::Result
     let mut buf = vec![0u8; film.piece];
     timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await??;
     let had = seed.fetched.lock().unwrap().len();
+    // The next piece is asked in full by then, so its requester waits for a free slot.
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let from = 10 * film.piece;
     stream.seek(std::io::SeekFrom::Start(from as u64)).await?;
@@ -1115,7 +1117,7 @@ async fn a_waited_piece_does_not_queue_behind_cancelled_ones() -> anyhow::Result
     let fetched = seed.fetched.lock().unwrap()[had..].to_vec();
     // Its own 2 s and no more: not the rest of the piece under way first (2 s more).
     let took = asked.elapsed();
-    ensure!(took < Duration::from_millis(3_500), "{took:?}");
+    ensure!(took < Duration::from_millis(3_200), "{took:?}");
     // (The one under way may have come in at that very moment.)
     let before = fetched.iter().position(|p| *p == 10);
     ensure!(before.is_some_and(|n| n <= 1), "{fetched:?}");
@@ -1199,7 +1201,7 @@ async fn a_slow_disk_is_not_a_silent_lender() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
     let film = Film::new(4 * KIB, KIB).await?;
     for slow_disk in [true, false] {
-        // 64 chunks a piece: the fifth of piece 1.
+        // 64 chunks a piece. The first and the last piece are fetched first: the fifth of piece 3.
         let memory = Memory::default();
         memory.1.store(if slow_disk { 69 } else { 0 }, SeqCst);
         let c = film
@@ -1224,18 +1226,18 @@ async fn a_slow_disk_is_not_a_silent_lender() -> anyhow::Result<()> {
             seed.set(State::Silent);
         }
         let stranger = film.seed(Is {
-            holds: |p| p == 1,
+            holds: |p| p == 3,
             ..is(2 * KIB, 0)
         });
         let live = c.t.live().context("not live")?;
         ensure!(live.add_peer_if_not_seen(stranger.listen().await?)?);
         let mut stream = c.t.clone().stream(0).await?;
-        stream
-            .seek(std::io::SeekFrom::Start(film.piece as u64))
-            .await?;
+        let from = 3 * film.piece;
+        stream.seek(std::io::SeekFrom::Start(from as u64)).await?;
         let mut buf = vec![0u8; film.piece];
         timeout(Duration::from_secs(9), stream.read_exact(&mut buf)).await??;
-        ensure!(buf[..] == film.data[film.piece..2 * film.piece]);
+        ensure!(buf[..] == film.data[from..]);
+        ensure!(seed.asked()[..2] == [0, 3], "{:?}", seed.asked());
         let (lent, all) = c.fetched()?;
         ensure!(stranger.conns.load(SeqCst) > 0, "it never connected");
         ensure!((all == lent) == slow_disk, "{} of the stranger", all - lent);

@@ -509,6 +509,23 @@ fn a_late_lender_is_helped_soon() {
     assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
 }
 
+/// Once it brought something its word counts: a second after its time, not at once.
+#[test]
+fn a_lender_that_delivered_is_given_its_time() {
+    let (mut t, fi) = tracker(2);
+    t.declare_whole(LENDER, 50 * MS, 50 * MS);
+    for i in 0..2 {
+        acq(&mut t, &fi, LENDER, &[], None);
+        ask(&mut t, i, LENDER);
+        let r = acq(&mut t, &fi, peer(1), &[i], None);
+        assert_eq!(matches!(r, AcquireResult::Helping(_)), i == 0, "{r:?}");
+        bring(&mut t, i, 0..N, LENDER);
+        let done = p(&t, i);
+        t.take_inflight(done);
+        t.mark_piece_hash_ok(done);
+    }
+}
+
 /// Until it brought something its word holds nobody back: a waited piece takes helpers at once,
 /// and the rest of what they were asked makes way.
 #[test]
@@ -617,9 +634,13 @@ fn a_slow_write_is_not_the_peers_silence() {
         assert!(t.whole[&LENDER].rest_until.is_none());
         let pace = t.get_inflight(p(&t, 1)).unwrap().pace_of(peer(1)).unwrap();
         assert!(pace < 30 * MS, "{pace:?}");
+        // The last chunk too: the piece is done before its write is.
+        let w = t.writes.begin(peer(1));
+        pass(&mut t, 5_000 * MS);
         bring(&mut t, 1, 32..N, peer(1));
         let took = t.take_inflight(p(&t, 1)).unwrap().elapsed;
         assert!(took < 1_000 * MS, "{took:?}");
+        drop(w);
         // From now on silence is silence.
         pass(&mut t, 5_000 * MS);
         assert!(idle(&t, 0));
