@@ -300,6 +300,8 @@ pub struct InflightPiece {
     next_seq: u32,
     /// Chunks of this piece written while it was in flight (only grows).
     written: u32,
+    /// A peer that sends whole pieces wrote some of what is here.
+    from_whole: bool,
     /// When the owner last delivered a chunk of this piece (when it got the piece if none).
     pub owner_last_chunk_at: Instant,
     /// Chunks of this piece the owner delivered, those another peer was faster with included.
@@ -331,6 +333,7 @@ impl InflightPiece {
             requests: HashMap::new(),
             next_seq: 0,
             written: 0,
+            from_whole: false,
             owner_last_chunk_at: Instant::now(),
             owner_delivered: 0,
             owner_pace_base: (Instant::now(), 0),
@@ -355,19 +358,18 @@ impl InflightPiece {
             .min()
     }
 
-    /// The peer sends whole pieces, is overdue with this one and brought nothing of it.
+    /// The peer sends whole pieces, and is overdue with some of this one.
     fn let_down(&self, peer: PeerHandle) -> bool {
-        let (expected, delivered) = if peer == self.peer {
-            (self.expected, self.owner_delivered)
+        let expected = if peer == self.peer {
+            self.expected
         } else if let Some(c) = self.contributors.iter().find(|c| c.peer == peer) {
-            (c.expected, c.delivered)
+            c.expected
         } else {
             return false;
         };
         expected.is_some()
             && !awaited(expected)
             && self.writes.since(peer).is_none()
-            && delivered == 0
             && self.requests.contains_key(&peer)
     }
 
@@ -630,6 +632,8 @@ pub struct TakenPiece {
     pub owner_piece_time: Option<Duration>,
     /// Whether more than one peer may have written its chunks.
     pub shared: bool,
+    /// A peer that sends whole pieces wrote some of it.
+    pub from_whole: bool,
 }
 
 /// Result of attempting to acquire a piece.
@@ -802,10 +806,12 @@ impl PieceTracker {
     }
 
     /// A peer that sends whole pieces and is overdue with one, or let one down lately: whatever
-    /// time it declares, it gets no new piece.
-    fn unfit(&self, peer: PeerHandle) -> bool {
+    /// time it declares, it gets no new piece. The rest ends early when a reader waits and the
+    /// others are silent.
+    fn unfit(&self, peer: PeerHandle, a_reader_waits: bool) -> bool {
         self.whole.get(&peer).is_some_and(|w| {
-            w.rest_until.is_some_and(|t| Instant::now() < t)
+            (w.rest_until.is_some_and(|t| Instant::now() < t)
+                && !(a_reader_waits && self.strangers_silent()))
                 || self
                     .inflight
                     .values()
@@ -823,28 +829,37 @@ impl PieceTracker {
         }
     }
 
-    /// A slow peer that sends whole pieces takes only pieces a reader waits on (step 0b), and none
-    /// from the queue, while the others bring a piece sooner than it would. Measured from what they
-    /// bring: connected peers that send nothing do not count, and with a reader waiting a second
-    /// of silence is enough. A waiting reader alone is not: the piece it would take next is the
-    /// one the reader waits on next.
+    /// The ordinary peers bring nothing. Connected ones that send nothing do not count.
+    fn strangers_silent(&self) -> bool {
+        // They bring more than the disk takes.
+        if self.writes.hang(|p| !self.whole.contains_key(p)) {
+            return false;
+        }
+        if self.strangers.last.is_some() {
+            return self.strangers.silent();
+        }
+        // Nothing measured yet: those that just started on a piece may well deliver.
+        !self
+            .inflight
+            .values()
+            .any(|i| !self.whole.contains_key(&i.peer) && i.undelivered(i.peer) && !i.owner_idle())
+    }
+
+    /// A slow peer that sends whole pieces takes only pieces a reader waits on, and no other from
+    /// the queue, while the others bring a piece sooner than it would. Measured from what they
+    /// bring; with a reader waiting a second of silence is enough. A waiting reader alone is not:
+    /// the piece it would take next is the one the reader waits on next.
     fn stays_out(&self, peer: PeerHandle, a_reader_waits: bool) -> bool {
         let Some(w) = self.whole.get(&peer).filter(|w| w.first > HELPER_IDLE) else {
             return false;
         };
-        // They bring more than the disk takes.
-        if self.writes.hang(|p| !self.whole.contains_key(p)) {
-            return true;
-        }
-        if self.strangers.last.is_none() {
-            // Nothing measured yet: those that just started on a piece may well deliver.
-            return self.inflight.values().any(|i| {
-                !self.whole.contains_key(&i.peer) && i.undelivered(i.peer) && !i.owner_idle()
-            });
+        let silent = self.strangers_silent();
+        let hang = self.writes.hang(|p| !self.whole.contains_key(p));
+        if hang || self.strangers.last.is_none() {
+            return !silent;
         }
         let piece = self.chunks.get_lengths().default_chunks_per_piece();
-        !(a_reader_waits && self.strangers.silent())
-            && self.strangers_bring(piece) < w.first.as_secs_f64()
+        !(a_reader_waits && silent) && self.strangers_bring(piece) < w.first.as_secs_f64()
     }
 
     /// In how many seconds the ordinary peers bring so many chunks, at their rate of late.
@@ -880,7 +895,7 @@ impl PieceTracker {
         avg: Option<Duration>,
     ) -> bool {
         if let Some(mine) = self.expected_in(Some(piece), peer) {
-            return !self.unfit(peer)
+            return !self.unfit(peer, true)
                 && match self.time_left(piece, info) {
                     Some(left) => mine < left,
                     None => info.owner_since.elapsed() >= mine.min(HELPER_IDLE),
@@ -924,12 +939,13 @@ impl PieceTracker {
         (req.can_steal)(piece).then(|| self.take_over(piece, from, req.peer))
     }
 
-    /// `peer`, helping with `piece`, should put it before all else it was asked: a peer that sends
-    /// whole pieces owns it and lets it wait.
-    pub fn is_held_up(&self, piece: ValidPieceIndex, peer: PeerHandle) -> bool {
+    /// `peer`, helping with `piece`, should put it before all else it was asked: it sends whole
+    /// pieces, so one before it takes as long again, or such a peer owns it and lets it wait.
+    pub fn comes_first(&self, piece: ValidPieceIndex, peer: PeerHandle) -> bool {
+        let whole = |p| self.whole.contains_key(p);
         self.inflight
             .get(&piece)
-            .is_some_and(|i| i.peer != peer && self.whole.contains_key(&i.peer))
+            .is_some_and(|i| i.peer != peer && (whole(&peer) || whole(&i.peer)))
     }
 
     /// The piece's chunks are all in and its hash is being checked.
@@ -1024,6 +1040,7 @@ impl PieceTracker {
                     c.start_walk(false);
                 }
             }
+            self.expect(piece, req.peer);
             return AcquireResult::Helping(piece);
         }
 
@@ -1031,7 +1048,7 @@ impl PieceTracker {
         // waits on that takes no helpers, or (step 3) when nothing is left to reserve.
         let whole = self.whole.contains_key(&req.peer);
         if whole {
-            if self.unfit(req.peer) {
+            if self.unfit(req.peer, !req.waited_pieces.is_empty()) {
                 return AcquireResult::NoneAvailable;
             }
             let single = req.waited_pieces.iter().copied().find_map(|p| {
@@ -1048,7 +1065,12 @@ impl PieceTracker {
             }
         }
         if self.stays_out(req.peer, !req.waited_pieces.is_empty()) {
-            return AcquireResult::NoneAvailable;
+            // Unless nobody fetches what a reader waits on: it may be the only one to have it.
+            let mut waited = req.waited_pieces.iter().copied();
+            return match waited.find(|p| self.is_free(*p) && (req.peer_has_piece)(*p)) {
+                Some(piece) => self.reserve_piece(piece, req.peer),
+                None => AcquireResult::NoneAvailable,
+            };
         }
 
         // 1. Try steal with 10x threshold (very slow peer)
@@ -1059,11 +1081,7 @@ impl PieceTracker {
         // 2. Try reserve from priority_pieces then queued pieces
         // First check priority pieces that aren't already downloaded or in-flight
         for piece in &mut req.priority_pieces {
-            if !self.chunks.is_piece_have(piece)
-                && !self.inflight.contains_key(&piece)
-                && !self.hashing.contains(&piece)
-                && (req.peer_has_piece)(piece)
-            {
+            if self.is_free(piece) && (req.peer_has_piece)(piece) {
                 return self.reserve_piece(piece, req.peer);
             }
         }
@@ -1094,6 +1112,13 @@ impl PieceTracker {
         }
 
         AcquireResult::NoneAvailable
+    }
+
+    /// Not here yet, and nobody fetches it.
+    fn is_free(&self, piece: ValidPieceIndex) -> bool {
+        !self.chunks.is_piece_have(piece)
+            && !self.inflight.contains_key(&piece)
+            && !self.hashing.contains(&piece)
     }
 
     /// Step 0c for `peer`: see there. A peer with undelivered asks of its own on the piece is not
@@ -1182,6 +1207,7 @@ impl PieceTracker {
         if !info.shared {
             // The stealer alone is blamed if the hash fails, so it fetches every chunk itself.
             info.written = 0;
+            info.from_whole = false;
             self.chunks.forget_chunks(piece);
             self.chunks.reserve_needed_piece(piece);
         } else {
@@ -1313,6 +1339,7 @@ impl PieceTracker {
                 .map(|t| t.max(inflight.owner_since.elapsed().saturating_sub(writing))),
             contributors,
             shared: inflight.shared,
+            from_whole: inflight.from_whole,
         })
     }
 
@@ -1674,6 +1701,8 @@ impl PieceTracker {
             && let Some(info) = self.inflight.get_mut(&p)
         {
             info.on_chunk(chunk, peer, first);
+            // One another peer was faster with is written too.
+            info.from_whole |= self.whole.contains_key(&peer);
             info.written += u32::from(first);
             if info.peer == peer {
                 info.owner_last_chunk_at = Instant::now();

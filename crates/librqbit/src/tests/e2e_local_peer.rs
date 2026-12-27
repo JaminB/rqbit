@@ -60,6 +60,10 @@ struct Is {
     holds: fn(u32) -> bool,
     /// Never unchokes.
     chokes: bool,
+    /// Its copy of these pieces is wrong.
+    bad: fn(u32) -> bool,
+    /// The pace it declares goes up and down by a quarter, twice a second (a lender).
+    swings: bool,
 }
 
 const fn is(kib_per_sec: usize, ms: u64) -> Is {
@@ -69,6 +73,8 @@ const fn is(kib_per_sec: usize, ms: u64) -> Is {
         whole: false,
         holds: |_| true,
         chokes: false,
+        bad: |_| false,
+        swings: false,
     }
 }
 
@@ -337,6 +343,9 @@ impl Seed {
                     m.extend(piece.to_be_bytes());
                     m.extend(begin.to_be_bytes());
                     m.extend(&self.data[from..from + len as usize]);
+                    if (self.is.bad)(piece) {
+                        m[13] ^= 1;
+                    }
                     w.write_all(&m).await?;
                     if self.is.whole {
                         let left = queue.iter().map(|b| b.0[0]).collect();
@@ -363,8 +372,8 @@ impl Seed {
     }
 }
 
-/// The seed as a local peer that declares this pace.
-struct Lender(Arc<Seed>, Option<LocalPace>);
+/// The seed as a local peer.
+struct Lender(Arc<Seed>, Instant);
 
 impl LocalPeer for Lender {
     fn connect(&self) -> Option<DuplexStream> {
@@ -377,18 +386,21 @@ impl LocalPeer for Lender {
     }
 
     fn pace(&self) -> Option<LocalPace> {
-        self.1
+        let is = &self.0.is;
+        let by = match (is.swings, self.1.elapsed().as_millis() / 500 % 2) {
+            (false, _) => 1.0,
+            (true, 0) => 1.25,
+            (true, _) => 0.8,
+        };
+        Some(LocalPace {
+            bytes_per_sec: ((is.kib_per_sec * KIB) as f64 * by) as u64,
+            round_trip: is.round_trip,
+        })
     }
 }
 
 fn lender(seed: &Arc<Seed>) -> Arc<dyn LocalPeer> {
-    Arc::new(Lender(
-        seed.clone(),
-        Some(LocalPace {
-            bytes_per_sec: (seed.is.kib_per_sec * KIB) as u64,
-            round_trip: seed.is.round_trip,
-        }),
-    ))
+    Arc::new(Lender(seed.clone(), Instant::now()))
 }
 
 struct Film {
@@ -719,6 +731,8 @@ struct Row {
     /// some twice among themselves whenever the reader waits.)
     wasted: (f64, bool),
     share: (f64, f64),
+    /// No single run may have more: first piece, longest wait (s), wasted pieces.
+    worst: Option<(f64, f64, f64)>,
 }
 
 /// The lender may put the first piece off by this much, beside strangers (s).
@@ -737,6 +751,7 @@ fn rows() -> Vec<Row> {
         waits,
         wasted,
         share,
+        worst: None,
     };
     let fast = lends(5 * KIB, 2);
     let any = (0.0, 1.0);
@@ -748,7 +763,7 @@ fn rows() -> Vec<Row> {
             fast,
             (1.0, 1.0, false),
             (2.0 + five, false),
-            any,
+            (0.05, 1.0),
         ),
         row(
             "T2",
@@ -768,15 +783,34 @@ fn rows() -> Vec<Row> {
             (0.0, false),
             (1.0, 1.0),
         ),
-        row(
-            "T4",
-            4,
-            is(256, 20),
-            lends(64, 150),
-            (0.5, 0.5, true),
-            (2.0, true),
-            any,
-        ),
+        Row {
+            worst: Some((1.0, 1.5, 8.0)),
+            ..row(
+                "T4",
+                4,
+                is(256, 20),
+                lends(64, 150),
+                (0.5, 0.5, true),
+                (2.0, true),
+                any,
+            )
+        },
+        // As T4, with 3 s a piece, now more, now less: it counts as slow, then not, and so on.
+        Row {
+            worst: Some((1.0, 1.5, 8.0)),
+            ..row(
+                "T20",
+                4,
+                is(256, 20),
+                Is {
+                    swings: true,
+                    ..lends(90, 150)
+                },
+                (0.5, 0.5, true),
+                (2.0, true),
+                any,
+            )
+        },
         Row {
             film: (8 * KIB, KIB, 192),
             ..row(
@@ -815,13 +849,14 @@ fn rows() -> Vec<Row> {
         },
         Row {
             then: Some((0.0, true, State::Silent)),
+            worst: Some((1.0, 1.5, 4.0)),
             ..row(
                 "T8",
                 2,
                 is(512, 20),
                 fast,
                 (3.0, 3.0, true),
-                (1.0, true),
+                (2.0, true),
                 (0.0, 0.0),
             )
         },
@@ -852,15 +887,18 @@ fn rows() -> Vec<Row> {
             )
         },
         // Many good strangers and a slow lender: it stays out of their way.
-        row(
-            "T18",
-            12,
-            is(256, 20),
-            lends(64, 150),
-            (0.5, 0.5, true),
-            (2.0, true),
-            (0.0, 0.05),
-        ),
+        Row {
+            worst: Some((1.0, 1.5, 8.0)),
+            ..row(
+                "T18",
+                12,
+                is(256, 20),
+                lends(64, 150),
+                (0.5, 0.5, true),
+                (2.0, true),
+                (0.0, 0.05),
+            )
+        },
     ]
 }
 
@@ -946,9 +984,15 @@ async fn table() -> anyhow::Result<()> {
                 late.push(line);
             }
         }
-        if r.name == "T1" {
-            let base = of(&without, |r| r.whole).0;
-            check("whole film", |r| r.whole, base * 0.05, true);
+        let later = match r.name {
+            "T1" | "T6" => of(&without, |r| r.whole).0 * 0.05,
+            _ => f64::INFINITY,
+        };
+        check("whole film", |r| r.whole, later, true);
+        if let Some((first, longest, wasted)) = r.worst {
+            check("worst first", |r| r.first, first, false);
+            check("worst longest", |r| r.longest, longest, false);
+            check("worst wasted", |r| r.wasted, wasted + 0.01, false);
         }
         check("longest", |r| r.longest, r.waits.1.max(0.1), r.waits.2);
         check("wasted", |r| r.wasted, r.wasted.0 + 0.01, r.wasted.1);
@@ -1293,6 +1337,194 @@ async fn a_lender_comes_and_goes() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Waits till `f` is true, `secs` at most.
+async fn wait_for(what: &str, secs: u64, f: impl Fn() -> bool) -> anyhow::Result<()> {
+    timeout(Duration::from_secs(secs), async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("not in {secs} s: {what}"))
+}
+
+/// The lender's copy of piece 2 is bad. It was dropped for it, a slow stranger is on the piece and
+/// the reader waits: the lender, back again, is asked the others and not that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piece_the_lender_has_wrong_is_not_asked_of_it_again() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(8 * KIB, 256).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let seed = film.seed(Is {
+        bad: |p| p == 2,
+        ..lends(KIB, 2)
+    });
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    let live = c.t.live().context("not live")?;
+    let ended = || {
+        let all = PeerStatsFilter {
+            state: PeerStatsFilterState::All,
+        };
+        let peers = live.per_peer_stats_snapshot(all).peers;
+        (peers.get(&LOCAL_PEER.to_string())).is_some_and(|p| p.counters.errors > 0)
+    };
+    wait_for("the check fails", 10, ended).await?;
+    // 4 s for the piece, the only one it has.
+    let stranger = film.seed(Is {
+        holds: |p| p == 2,
+        ..is(64, 0)
+    });
+    let addr = stranger.listen().await?;
+    ensure!(live.add_peer_if_not_seen(addr)?);
+    let on_it = || (c.t.inflight_holder(2)).is_some_and(|h| h.owner == addr);
+    wait_for("the stranger takes it", 5, on_it).await?;
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    let mut stream = c.t.clone().stream(0).await?;
+    let mut read = vec![];
+    timeout(Duration::from_secs(20), stream.read_to_end(&mut read)).await??;
+    ensure!(read == *film.data, "the reader got something else");
+    let asked = seed.asked();
+    ensure!(
+        asked.iter().filter(|p| **p == 2).count() == 1,
+        "{asked:?} asked"
+    );
+    ensure!(seed.conns.load(SeqCst) == 2);
+    // And nothing the stranger brought was thrown away.
+    c.completed(20).await?;
+    let used = c.bytes(|c| c.accepted_bytes)?.1;
+    ensure!(used == (film.data.len() + film.piece) as u64, "{used} used");
+    Ok(())
+}
+
+/// Every piece the lender has is wrong. After three it is left alone, also over pauses and when it
+/// is set again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lender_with_bad_pieces_is_left_alone() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(4 * KIB, 256).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let seed = film.seed(Is {
+        bad: |_| true,
+        ..lends(KIB, 2)
+    });
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    for n in 1..=3 {
+        wait_for("a connection", 5, || seed.conns.load(SeqCst) == n).await?;
+        let gone = || Arc::strong_count(&seed) == 2;
+        wait_for("it is dropped", 5, gone).await?;
+        c.session.pause(&c.t).await?;
+        c.session.unpause(&c.t).await?;
+    }
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    ensure!(seed.conns.load(SeqCst) == 3);
+    let mut fetched = seed.fetched.lock().unwrap().clone();
+    let n = fetched.len();
+    fetched.sort_unstable();
+    fetched.dedup();
+    ensure!(fetched.len() == n && n >= 3, "{fetched:?} of {n}");
+    Ok(())
+}
+
+/// The reader waits on a piece only the lender has, 4 s each, while strangers that lack it bring
+/// the rest of the film for half a minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_lender_brings_what_only_it_has() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(32 * KIB, 256).await?;
+    let mut addrs = vec![];
+    for _ in 0..4 {
+        let s = film.seed(Is {
+            holds: |p| p != 100,
+            ..is(256, 20)
+        });
+        addrs.push(s.listen().await?);
+    }
+    let c = film
+        .client(film.torrent.clone(), addrs, Default::default())
+        .await?;
+    let enough = || c.fetched().is_ok_and(|f| f.1 > 2 * 1024 * KIB as u64);
+    wait_for("the strangers deliver", 20, enough).await?;
+    let seed = film.seed(lends(64, 150));
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    let mut stream = c.t.clone().stream(0).await?;
+    let from = 100 * film.piece;
+    stream.seek(std::io::SeekFrom::Start(from as u64)).await?;
+    let mut buf = vec![0u8; film.piece];
+    // A second till it is asked, its own 4 s.
+    timeout(Duration::from_secs(7), stream.read_exact(&mut buf))
+        .await
+        .with_context(|| format!("not in 7 s; asked {:?}", seed.asked()))??;
+    ensure!(buf[..] == film.data[from..from + film.piece]);
+    Ok(())
+}
+
+/// Taken away and another set at once: that one is connected, without the wait after an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lender_set_right_after_another_is_connected() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(16 * KIB, 256).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let seeds = [film.seed(lends(KIB, 2)), film.seed(lends(KIB, 2))];
+    // The same one again too.
+    for (i, n) in [(0, 1), (1, 1), (1, 2), (0, 2)] {
+        c.t.set_local_peer(None)?;
+        c.t.set_local_peer(Some(lender(&seeds[i])))?;
+        let had = seeds[i].fetched.lock().unwrap().len();
+        wait_for("it is connected and delivers", 4, || {
+            seeds[i].conns.load(SeqCst) == n && seeds[i].fetched.lock().unwrap().len() > had
+        })
+        .await
+        .with_context(|| format!("lender {i}, time {n}"))?;
+    }
+    Ok(())
+}
+
+/// As it is connected something else is set, or nothing: it is not used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lender_taken_away_while_it_connects_is_not_used() -> anyhow::Result<()> {
+    struct Fickle {
+        seed: Arc<Seed>,
+        t: Arc<ManagedTorrent>,
+        next: Option<Arc<dyn LocalPeer>>,
+    }
+    impl LocalPeer for Fickle {
+        fn connect(&self) -> Option<DuplexStream> {
+            self.t.set_local_peer(self.next.clone()).unwrap();
+            lender(&self.seed).connect()
+        }
+        fn pace(&self) -> Option<LocalPace> {
+            lender(&self.seed).pace()
+        }
+    }
+
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(4 * KIB, 256).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let (old, new) = (film.seed(lends(KIB, 2)), film.seed(lends(KIB, 2)));
+    for next in [None, Some(lender(&new))] {
+        let another = next.is_some();
+        c.t.set_local_peer(Some(Arc::new(Fickle {
+            seed: old.clone(),
+            t: c.t.clone(),
+            next,
+        })))?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ensure!(old.asked().is_empty(), "{:?}", old.asked());
+        ensure!(new.asked().is_empty() != another);
+    }
+    c.completed(20).await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_torrent_takes_no_lender() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
@@ -1304,6 +1536,9 @@ async fn a_private_torrent_takes_no_lender() -> anyhow::Result<()> {
     if c.t.set_local_peer(Some(lender(&seed))).is_ok() {
         bail!("accepted");
     }
+    // Set before it was known to be private (a magnet link): past the check above.
+    c.t.shared.local_peer.set(Some(lender(&seed)));
+    c.t.live().context("not live")?.on_local_peer_set();
     tokio::time::sleep(Duration::from_millis(300)).await;
     ensure!(seed.conns.load(SeqCst) == 0);
     Ok(())

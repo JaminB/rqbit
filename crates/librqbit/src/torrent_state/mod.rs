@@ -198,7 +198,7 @@ pub struct ManagedTorrentShared {
 
     pub(crate) client_name_and_version: String,
 
-    pub(crate) local_peer: RwLock<Option<Arc<dyn crate::LocalPeer>>>,
+    pub(crate) local_peer: crate::local_peer::LocalPeerSlot,
 }
 
 impl ManagedTorrentShared {
@@ -329,7 +329,9 @@ impl ManagedTorrent {
     /// [`crate::LOCAL_PEER`] beside the ordinary ones. In any state of the torrent; kept over a
     /// pause. Setting it again connects it at once if it is not connected (instead of after the
     /// wait that follows an error); None disconnects it, also needed before setting another one.
-    /// Refused for a private torrent.
+    /// Refused for a private torrent. A piece that failed its check with something of the local
+    /// peer in it is not asked of it again, whoever is set; after three that were all its own
+    /// nothing is.
     pub fn set_local_peer(&self, peer: Option<Arc<dyn crate::LocalPeer>>) -> anyhow::Result<()> {
         let private = || {
             self.metadata
@@ -340,7 +342,7 @@ impl ManagedTorrent {
         if peer.is_some() && private() {
             bail!("the torrent is private");
         }
-        *self.shared.local_peer.write() = peer;
+        self.shared.local_peer.set(peer);
         if let Some(live) = self.live() {
             live.on_local_peer_set();
         }

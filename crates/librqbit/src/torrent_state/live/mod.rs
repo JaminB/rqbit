@@ -606,11 +606,17 @@ impl TorrentStateLive {
         self: Arc<Self>,
         addr: SocketAddr,
         permit: Option<OwnedSemaphorePermit>,
-        local: Option<(Arc<dyn LocalPeer>, tokio::io::DuplexStream)>,
+        // The local peer, the pipe to it, and which one it is (`LocalPeerSlot::get`).
+        local: Option<(Arc<dyn LocalPeer>, tokio::io::DuplexStream, u64)>,
     ) -> crate::Result<()> {
         let state = self;
-        let (local, pipe) = local.unzip();
+        let set = local.as_ref().map(|l| l.2);
+        let (local, pipe) = local.map(|(peer, pipe, _)| (peer, pipe)).unzip();
         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
+        // Taken away since it was looked up: `on_local_peer_set` found no connection to end.
+        if set.is_some_and(|n| n != state.shared.local_peer.get().0) {
+            let _ = tx.send(WriterRequest::Disconnect(Ok(())));
+        }
         let counters = state
             .peers
             .with_peer(addr, |p| p.stats.counters.clone())
@@ -747,7 +753,7 @@ impl TorrentStateLive {
 
     /// The local peer was set or taken away, or the torrent just went live.
     pub(crate) fn on_local_peer_set(&self) {
-        if self.shared.local_peer.read().is_none() {
+        if self.shared.local_peer.get().1.is_none() {
             self.peers.with_peer(LOCAL_PEER, |peer| {
                 let tx = match peer.get_state() {
                     PeerState::Connecting(tx) => tx,
@@ -772,11 +778,13 @@ impl TorrentStateLive {
             {
                 continue;
             }
-            if self.shared.options.disable_upload() && self.is_finished_and_no_active_streams() {
+            if self.shared.local_peer.given_up()
+                || self.shared.options.disable_upload() && self.is_finished_and_no_active_streams()
+            {
                 self.peers.mark_peer_not_needed(LOCAL_PEER);
                 continue;
             }
-            let peer = self.shared.local_peer.read().clone();
+            let (set, peer) = self.shared.local_peer.get();
             let Some((peer, pipe)) = peer.and_then(|p| p.connect().map(|pipe| (p, pipe))) else {
                 debug!("the local peer does not connect now");
                 continue;
@@ -784,15 +792,14 @@ impl TorrentStateLive {
             if let Err(e) = aframe!(self.clone().task_manage_outgoing_peer(
                 LOCAL_PEER,
                 None,
-                Some((peer, pipe))
+                Some((peer, pipe, set))
             ))
             .await
             {
                 debug!("local peer: {e:#}");
             }
-            // Taken away and set again before that connection had ended.
-            let not_needed = |p: &Peer| matches!(p.get_state(), PeerState::NotNeeded);
-            if self.peers.with_peer(LOCAL_PEER, not_needed) == Some(true) && !self.is_finished() {
+            // Set anew before that connection had ended, however it did: no wait.
+            if self.shared.local_peer.get().0 != set {
                 self.on_local_peer_set();
             }
         }
@@ -1630,7 +1637,9 @@ impl PeerHandler {
                     waited_pieces: &waited,
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
-                    peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
+                    peer_has_piece: |p| {
+                        bf.get(p.get() as usize).map(|v| *v) == Some(true) && self.trusted_with(p)
+                    },
                     can_steal: |p| {
                         self.state.per_piece_locks[p.get_usize()]
                             .try_write()
@@ -1652,7 +1661,10 @@ impl PeerHandler {
                     AcquireResult::Helping(piece) => {
                         debug!("helping with piece {}", piece);
                         // Its chunks would queue behind all we asked before.
-                        if waited.contains(&piece) && pieces.is_held_up(piece, self.addr) {
+                        if waited.contains(&piece)
+                            && !self.all_here_soon()
+                            && pieces.comes_first(piece, self.addr)
+                        {
                             for p in pieces.leave_unwaited(self.addr, &waited) {
                                 live.cancel_inflight_requests_for_piece(p);
                             }
@@ -1815,11 +1827,7 @@ impl PeerHandler {
     /// Its unserved requests of its own unwaited pieces are cancelled (and asked again later): the
     /// waited chunks would queue behind them at the peer.
     fn switch_to_help(&self, current: ValidPieceIndex) -> crate::Result<Option<ValidPieceIndex>> {
-        // A fast local peer has all it was asked in a moment: cancelling would throw that away,
-        // its blocks being in the pipe already. It helps when it is done.
-        if self.local_pace().is_some_and(|p| {
-            p.all_under_way(self.state.lengths.default_piece_length()) < Duration::from_secs(1)
-        }) {
+        if self.all_here_soon() {
             return Ok(None);
         }
         let waited: Vec<ValidPieceIndex> = self
@@ -1839,6 +1847,7 @@ impl PeerHandler {
                     .iter()
                     .copied()
                     .filter(|w| l.bitfield.get(w.get_usize()).map(|v| *v) == Some(true))
+                    .filter(|w| self.trusted_with(*w))
                     .collect()
             })
             .unwrap_or_default();
@@ -2383,6 +2392,13 @@ impl PeerHandler {
                         .with_context(|| format!("error checking piece={index}"))
                 })?;
 
+            // Before it can be handed out again.
+            if !checked && taken.from_whole {
+                let alone = !taken.shared;
+                let slot = &state.shared.local_peer;
+                slot.failed(chunk_info.piece_index, alone);
+            }
+
             match checked {
                 true => {
                     {
@@ -2550,6 +2566,19 @@ impl PeerHandler {
         }
     }
 
+    /// A fast local peer has all it was asked in a moment: cancelling would throw that away, its
+    /// blocks being in the pipe already. It helps when it is done.
+    fn all_here_soon(&self) -> bool {
+        self.local_pace().is_some_and(|p| {
+            p.all_under_way(self.state.lengths.default_piece_length()) < Duration::from_secs(1)
+        })
+    }
+
+    /// Not a local peer that may have a bad copy of the piece.
+    fn trusted_with(&self, piece: ValidPieceIndex) -> bool {
+        self.local.is_none() || self.state.shared.local_peer.trusted_with(piece)
+    }
+
     /// What a local peer declares.
     fn local_pace(&self) -> Option<LocalPace> {
         let p = self.local.as_ref()?;
@@ -2693,6 +2722,7 @@ mod helper_seam_tests {
             contributors: vec![owner, "127.0.0.1:2".parse().unwrap()],
             owner_piece_time: Some(Duration::from_secs(8)),
             shared: false,
+            from_whole: false,
         };
         assert_eq!(
             piece_time_credit(&taken),

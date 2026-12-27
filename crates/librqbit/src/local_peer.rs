@@ -5,9 +5,14 @@
 //! declares. No stranger hears of it, and it counts in no limit and no number of peers.
 
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
+
+use librqbit_core::lengths::ValidPieceIndex;
+use parking_lot::RwLock;
 
 /// The address the local peer goes by (per-peer stats, `inflight_holder`). Nothing can be reached
 /// at it, and it is refused when a tracker, the DHT or another peer names it.
@@ -19,6 +24,48 @@ pub(crate) fn is_local_peer(addr: &SocketAddr) -> bool {
 
 /// Pieces asked beyond the one on its way, at most.
 const MAX_AHEAD: u32 = 3;
+
+/// With so many pieces that were all its own and failed their check the local peer is left alone.
+const MAX_BAD: usize = 3;
+
+/// The local peer of a torrent, for as long as the torrent is known.
+#[derive(Default)]
+pub(crate) struct LocalPeerSlot {
+    /// And how often it was set or taken away, to tell whether a connection is of this one.
+    set: RwLock<(u64, Option<Arc<dyn LocalPeer>>)>,
+    /// Pieces that failed their check and had chunks of the local peer: it has a bad copy of
+    /// them, or may have. And how many of them it brought alone, so that it is to blame.
+    bad: RwLock<(HashSet<ValidPieceIndex>, usize)>,
+}
+
+impl LocalPeerSlot {
+    pub fn set(&self, peer: Option<Arc<dyn LocalPeer>>) {
+        let mut g = self.set.write();
+        *g = (g.0 + 1, peer);
+    }
+
+    pub fn get(&self) -> (u64, Option<Arc<dyn LocalPeer>>) {
+        self.set.read().clone()
+    }
+
+    /// The piece failed its check. `alone`: all of it was the local peer's.
+    pub fn failed(&self, piece: ValidPieceIndex, alone: bool) {
+        let mut bad = self.bad.write();
+        bad.0.insert(piece);
+        bad.1 += usize::from(alone);
+    }
+
+    /// It is not asked for anything any more.
+    pub fn given_up(&self) -> bool {
+        self.bad.read().1 >= MAX_BAD
+    }
+
+    /// It may be asked for the piece.
+    pub fn trusted_with(&self, piece: ValidPieceIndex) -> bool {
+        let bad = self.bad.read();
+        bad.1 < MAX_BAD && !bad.0.contains(&piece)
+    }
+}
 
 /// See [`crate::ManagedTorrent::set_local_peer`].
 pub trait LocalPeer: Send + Sync + 'static {
@@ -94,6 +141,23 @@ mod tests {
         assert_eq!(w(10 << 20, 200), 129);
         assert_eq!(w(100 << 20, 200), 193, "at most three ahead");
         assert_eq!(w(0, 200), 65);
+    }
+
+    /// A stranger may have spoiled a shared piece: that bars the piece only.
+    #[test]
+    fn only_pieces_it_brought_alone_count_against_it() {
+        let lengths = librqbit_core::lengths::Lengths::new(16 << 14, 1 << 14).unwrap();
+        let p = |i| lengths.validate_piece_index(i).unwrap();
+        let slot = LocalPeerSlot::default();
+        for i in 0..5 {
+            slot.failed(p(i), false);
+            assert!(!slot.trusted_with(p(i)));
+        }
+        slot.failed(p(5), true);
+        slot.failed(p(6), true);
+        assert!(!slot.given_up() && slot.trusted_with(p(8)) && !slot.trusted_with(p(6)));
+        slot.failed(p(7), true);
+        assert!(slot.given_up() && !slot.trusted_with(p(8)));
     }
 
     #[test]
