@@ -1399,6 +1399,36 @@ async fn a_lender_counts_as_no_peer() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Once its first piece passed the check it gets the next at once. (Its requester was told there
+/// is nothing for it, and nobody reads: it would ask again after 5 s.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lender_goes_on_once_it_proved_itself() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(8 * KIB, 256).await?;
+    let mut addrs = vec![];
+    let strangers: Vec<_> = (0..4).map(|_| film.seed(is(256, 0))).collect();
+    for s in &strangers {
+        addrs.push(s.listen().await?);
+    }
+    let c = film
+        .client(film.torrent.clone(), addrs, Default::default())
+        .await?;
+    timeout(Duration::from_secs(20), async {
+        while c.fetched().is_ok_and(|f| f.1 < 1024 * KIB as u64) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let seed = film.seed(lends(5 * KIB, 2));
+    let start = Instant::now();
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    // Seven MiB: 1.2 s of all together, 7 s of the strangers.
+    c.completed(20).await?;
+    let took = start.elapsed();
+    ensure!(took < Duration::from_secs(4), "{took:?}");
+    Ok(())
+}
+
 /// Its pipe closes in the middle of a piece: the pieces are free at once, and it is back when it
 /// is set again. A pause keeps it.
 #[tokio::test(flavor = "multi_thread")]

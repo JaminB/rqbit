@@ -770,11 +770,9 @@ impl PieceTracker {
         (w.first, w.each) = (first, each);
     }
 
-    /// A piece all of `peer`'s passed its check.
-    pub fn proved(&mut self, peer: PeerHandle) {
-        if let Some(w) = self.whole.get_mut(&peer) {
-            w.proven = true;
-        }
+    /// A piece all of `peer`'s passed its check. True for the first: it may have more now.
+    pub fn proved(&mut self, peer: PeerHandle) -> bool {
+        (self.whole.get_mut(&peer)).is_some_and(|w| !std::mem::replace(&mut w.proven, true))
     }
 
     /// `piece` is held by a peer that sends whole pieces, but the hold does not count for the

@@ -2430,8 +2430,8 @@ impl PeerHandler {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         let pieces = g.get_pieces_mut()?;
                         pieces.mark_piece_hash_ok(chunk_info.piece_index);
-                        if taken.from_whole && !taken.shared {
-                            pieces.proved(addr);
+                        if taken.from_whole && !taken.shared && pieces.proved(addr) {
+                            state.new_pieces_notify.notify_waiters();
                         }
                     }
                     verdict.given = true;
