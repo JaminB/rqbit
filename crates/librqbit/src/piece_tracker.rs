@@ -60,7 +60,7 @@ const RATE_SPAN: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy)]
 struct Expected {
     eta: Instant,
-    /// Past it a waited piece is not left to the peer alone any longer.
+    /// Past it the piece is not left to the peer any longer.
     late: Instant,
     /// Past it the peer counts as idle.
     due: Instant,
@@ -79,9 +79,17 @@ struct WholePeer {
     /// Each further piece asked with it.
     each: Duration,
     strikes: u32,
-    /// It brought something once: until then the times it declares hold nobody back.
+    /// It brought a piece that passed its check: until then it holds nobody back.
     proven: bool,
+    /// The longest one took it, and when it brought the last.
+    shown: Duration,
+    done: Option<Instant>,
     rest_until: Option<Instant>,
+}
+
+/// How long a piece may take a peer that has shown it needs `t`.
+fn grace(t: Duration) -> Duration {
+    (t + PACE_HORIZON).max(t * 3 / 2)
 }
 
 /// A write that took less is not looked at: nothing here is judged that finely.
@@ -765,15 +773,61 @@ impl PieceTracker {
         (w.first, w.each) = (first, each);
     }
 
+    /// A piece all of `peer`'s passed its check, `elapsed` after it was reserved.
+    pub fn proved(&mut self, peer: PeerHandle, elapsed: Duration) {
+        let Some(w) = self.whole.get_mut(&peer) else {
+            return;
+        };
+        let took = w.done.map_or(elapsed, |d| elapsed.min(d.elapsed()));
+        w.shown = w.shown.max(took);
+        w.done = Some(Instant::now());
+        w.proven = true;
+    }
+
+    /// `piece` is held by a peer that sends whole pieces, but the hold does not count for the
+    /// ordinary `peer`, which takes the piece as if it were queued: the holder never brought one,
+    /// or takes longer than it ever did, or `peer` has the piece sooner (`avg`: its mean piece
+    /// time), or all ordinary peers together if a reader waits on it.
+    fn lapsed(
+        &self,
+        piece: ValidPieceIndex,
+        peer: PeerHandle,
+        avg: Option<Duration>,
+        waited: bool,
+    ) -> bool {
+        let Some(info) = self.inflight.get(&piece) else {
+            return false;
+        };
+        let Some(w) = self.whole.get(&info.peer) else {
+            return false;
+        };
+        if self.whole.contains_key(&peer) {
+            return false;
+        }
+        let now = Instant::now() - self.writes.time(info.peer);
+        let Some(e) = info.expected.filter(|e| w.proven && now < e.late) else {
+            return true;
+        };
+        let mut needs = avg.unwrap_or(Duration::MAX);
+        if waited {
+            let all = self.strangers_bring(self.missing(piece, info));
+            needs = needs.min(Duration::try_from_secs_f64(all).unwrap_or(Duration::MAX));
+        }
+        e.eta.saturating_duration_since(now) >= needs
+    }
+
+    /// Pieces asked of `peer` that it has not brought, but for `piece`.
+    fn ahead(&self, piece: Option<ValidPieceIndex>, peer: PeerHandle) -> u32 {
+        let n = (self.inflight.iter())
+            .filter(|(p, i)| Some(**p) != piece && i.undelivered(peer))
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
     /// How long `piece` asked of `peer` now would take. None: it does not send whole pieces.
     fn expected_in(&self, piece: Option<ValidPieceIndex>, peer: PeerHandle) -> Option<Duration> {
         let w = self.whole.get(&peer)?;
-        let ahead = self
-            .inflight
-            .iter()
-            .filter(|(p, i)| Some(**p) != piece && i.undelivered(peer))
-            .count();
-        Some(w.first + w.each * u32::try_from(ahead).unwrap_or(u32::MAX))
+        Some(w.first + w.each * self.ahead(piece, peer))
     }
 
     /// `peer` starts on the piece: note when it should bring it, if it sends whole pieces.
@@ -781,20 +835,16 @@ impl PieceTracker {
         let Some(t) = self.expected_in(Some(piece), peer) else {
             return;
         };
+        let ahead = self.ahead(Some(piece), peer);
         let Some(info) = self.inflight.get_mut(&piece) else {
             return;
         };
         let now = Instant::now();
         // One that never brought anything gets no extra time, and rests if others were faster than
         // that: else it would be given the next piece, and the next.
-        let proven = self.whole.get(&peer).is_some_and(|w| w.proven);
-        let (late, due) = if proven {
-            (
-                (t + PACE_HORIZON).max(t * 3 / 2),
-                HELPER_IDLE.max(t * 3 / 2),
-            )
-        } else {
-            (Duration::ZERO, t * 3 / 2)
+        let (late, due) = match self.whole.get(&peer).filter(|w| w.proven) {
+            Some(w) => (grace(w.shown * (ahead + 1)), HELPER_IDLE.max(t * 3 / 2)),
+            None => (Duration::ZERO, t * 3 / 2),
         };
         let e = Some(Expected {
             eta: now + t,
@@ -842,10 +892,17 @@ impl PieceTracker {
             return self.strangers.silent();
         }
         // Nothing measured yet: those that just started on a piece may well deliver.
-        !self
-            .inflight
-            .values()
-            .any(|i| !self.whole.contains_key(&i.peer) && i.undelivered(i.peer) && !i.owner_idle())
+        !self.inflight.values().any(|i| {
+            std::iter::once(i.peer)
+                .chain(i.contributors.iter().map(|c| c.peer))
+                .any(|p| !self.whole.contains_key(&p) && i.undelivered(p) && i.delivers(p))
+        })
+    }
+
+    /// `peer` sends whole pieces, brought none yet, and others deliver: it is to prove itself on a
+    /// piece out of their way.
+    fn on_trial(&self, peer: PeerHandle) -> bool {
+        self.whole.get(&peer).is_some_and(|w| !w.proven) && !self.strangers_silent()
     }
 
     /// A slow peer that sends whole pieces takes only pieces a reader waits on, and no other from
@@ -991,6 +1048,16 @@ impl PieceTracker {
             return AcquireResult::Helping(piece);
         }
 
+        // A waited piece whose holder does not count.
+        let lapsed = req.waited_pieces.iter().copied().find(|p| {
+            self.lapsed(*p, req.peer, req.peer_avg_time, true)
+                && (req.peer_has_piece)(*p)
+                && (req.can_steal)(*p)
+        });
+        if let Some(piece) = lapsed {
+            return self.take_from_holder(piece, req.peer);
+        }
+
         // 0b. Help with a piece a reader waits on that another peer holds. Only helpers that walk
         // it or were asked chunks it misses count against the cap (not the owner). A slot is
         // held by delivery: at the cap, the helper idle longest (past HELPER_IDLE), else one much
@@ -1024,6 +1091,7 @@ impl PieceTracker {
         // A peer that sends whole pieces fetches all of a piece it takes over: only one a reader
         // waits on that takes no helpers.
         let whole = self.whole.contains_key(&req.peer);
+        let trial = self.on_trial(req.peer);
         if whole {
             if self.unfit(req.peer, !req.waited_pieces.is_empty()) {
                 return AcquireResult::NoneAvailable;
@@ -1037,11 +1105,17 @@ impl PieceTracker {
                     && (req.can_steal)(p))
                 .then_some((p, i.peer))
             });
-            if let Some((piece, from)) = single {
+            if let Some((piece, from)) = single.filter(|_| !trial) {
                 return self.take_over(piece, from, req.peer);
             }
         }
-        if self.stays_out(req.peer, !req.waited_pieces.is_empty()) {
+        // On trial: one piece at a time.
+        if trial && (self.inflight.values()).any(|i| i.peer == req.peer || i.undelivered(req.peer))
+        {
+            return AcquireResult::NoneAvailable;
+        }
+        let stays_out = self.stays_out(req.peer, !req.waited_pieces.is_empty());
+        if trial || stays_out {
             // Unless nobody fetches what a reader waits on: it may be the only one to have it. Not
             // at once: others that have it start on it as soon as they are free.
             let mut free = req.waited_pieces.to_vec();
@@ -1053,7 +1127,14 @@ impl PieceTracker {
                     return self.reserve_piece(p, req.peer);
                 }
             }
-            return AcquireResult::NoneAvailable;
+            let last = if stays_out {
+                None
+            } else {
+                self.last_piece(&mut req)
+            };
+            return last.map_or(AcquireResult::NoneAvailable, |p| {
+                self.reserve_piece(p, req.peer)
+            });
         }
 
         // 1. Try steal with 10x threshold (very slow peer)
@@ -1063,9 +1144,19 @@ impl PieceTracker {
 
         // 2. Try reserve from priority_pieces then queued pieces
         // First check priority pieces that aren't already downloaded or in-flight
+        let held: Vec<_> = (self.inflight.keys().copied())
+            .filter(|p| self.lapsed(*p, req.peer, req.peer_avg_time, false))
+            .filter(|p| (req.can_steal)(*p))
+            .collect();
         for piece in &mut req.priority_pieces {
-            if self.is_free(piece) && (req.peer_has_piece)(piece) {
+            if !(req.peer_has_piece)(piece) {
+                continue;
+            }
+            if self.is_free(piece) {
                 return self.reserve_piece(piece, req.peer);
+            }
+            if held.contains(&piece) {
+                return self.take_from_holder(piece, req.peer);
             }
         }
 
@@ -1073,12 +1164,15 @@ impl PieceTracker {
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
         let queued: Vec<_> = self
             .chunks
-            .iter_queued_pieces(req.file_priorities, req.file_infos)
+            .iter_queued_pieces(req.file_priorities, req.file_infos, &held)
             .collect();
 
         for piece in queued {
             // A piece being hashed is not handed out again (it may be queued by a re-selection).
             if (req.peer_has_piece)(piece) && !self.hashing.contains(&piece) {
+                if held.contains(&piece) {
+                    return self.take_from_holder(piece, req.peer);
+                }
                 return self.reserve_piece(piece, req.peer);
             }
         }
@@ -1093,6 +1187,31 @@ impl PieceTracker {
         }
 
         AcquireResult::NoneAvailable
+    }
+
+    fn take_from_holder(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
+        match self.inflight.get(&piece).map(|i| i.peer) {
+            Some(from) => self.take_over(piece, from, peer),
+            None => AcquireResult::NoneAvailable,
+        }
+    }
+
+    /// Of the free pieces `req.peer` has, the one the others come to last: to prove itself on
+    /// ([`Self::on_trial`]).
+    fn last_piece<I, P, S>(&self, req: &mut AcquireRequest<I, P, S>) -> Option<ValidPieceIndex>
+    where
+        I: Iterator<Item = ValidPieceIndex>,
+        P: Fn(ValidPieceIndex) -> bool,
+        S: Fn(ValidPieceIndex) -> bool,
+    {
+        let may = |p: &ValidPieceIndex| self.is_free(*p) && (req.peer_has_piece)(*p);
+        let next = req.priority_pieces.by_ref().filter(may).last();
+        next.or_else(|| {
+            (self.chunks)
+                .iter_queued_pieces(req.file_priorities, req.file_infos, &[])
+                .filter(may)
+                .last()
+        })
     }
 
     /// Not here yet, and nobody fetches it.
@@ -1418,6 +1537,9 @@ impl PieceTracker {
         let Some(info) = self.inflight.get(&piece) else {
             return false;
         };
+        if self.lapsed(piece, peer, avg, true) || self.on_trial(peer) {
+            return false;
+        }
         // Work nobody else does (stale asks) lets in again only a peer with no undelivered asks
         // of its own on the piece: a stalled one would take a walking slot for nothing.
         let fresh_work = || !info.undelivered(peer) && self.has_work_for(piece, info, peer);
@@ -1679,7 +1801,7 @@ impl PieceTracker {
                 Some((p, c.chunk_index, first))
             });
         if let Some(w) = self.whole.get_mut(&peer) {
-            (w.strikes, w.rest_until, w.proven) = (0, None, true);
+            (w.strikes, w.rest_until) = (0, None);
         } else if let Some((_, _, first)) = first_time {
             self.strangers.last = Some(Instant::now());
             if first {

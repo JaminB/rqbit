@@ -267,7 +267,7 @@ fn n_pause_during_hashing_requeues_the_piece() {
     t.take_inflight(p0).unwrap();
     let fp: FilePriorities = (0..fi.len()).collect();
     let chunks = t.into_chunks();
-    assert!(chunks.iter_queued_pieces(&fp, &fi).any(|x| x == p0));
+    assert!(chunks.iter_queued_pieces(&fp, &fi, &[]).any(|x| x == p0));
 }
 
 /// A contributor with a request out is not forgotten though the list is full: its chunk would be
