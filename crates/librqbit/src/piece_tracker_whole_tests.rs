@@ -382,10 +382,24 @@ fn a_lapsed_piece_is_not_stolen_out_of_turn() {
     ask(&mut t, 2, LENDER);
     pass(&mut t, 5_000 * MS);
     let r = acq(&mut t, &fi, peer(1), &[], Some(100 * MS));
-    assert!(
-        matches!(r, AcquireResult::Reserved(x) if x.get() == 0),
-        "{r:?}"
-    );
+    assert!(matches!(r, AcquireResult::Reserved(x) if x.get() == 0), "{r:?}");
+}
+
+/// What the lender wrote of a piece is lost to who takes it over: that counts. Its last chunks are
+/// helped with instead.
+#[test]
+fn a_piece_nearly_here_is_not_started_anew() {
+    let (mut t, fi) = tracker(64);
+    t.declare_whole(LENDER, 3_000 * MS, 3_000 * MS);
+    proven(&mut t);
+    acq(&mut t, &fi, LENDER, &[], None);
+    ask(&mut t, 0, LENDER);
+    pass(&mut t, 2_500 * MS);
+    bring(&mut t, 0, 0..60, LENDER);
+    (0..10).for_each(|_| t.strangers.add());
+    let r = acq(&mut t, &fi, peer(1), &[0], Some(4_000 * MS));
+    assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
+    assert_eq!(t.get_inflight(p(&t, 0)).unwrap().written, 60);
 }
 
 /// Beside strangers that deliver it proves itself on the last piece in line, one at a time, and

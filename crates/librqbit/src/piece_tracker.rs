@@ -804,17 +804,38 @@ impl PieceTracker {
         if self.whole.contains_key(&peer) {
             return false;
         }
-        let now = Instant::now() - self.writes.time(info.peer);
+        // Its chunk is being written.
+        if self.writes.since(info.peer).is_some() {
+            return false;
+        }
+        let now = Instant::now();
         let Some(e) = info.expected.filter(|e| w.proven && now < e.late) else {
             return true;
         };
-        let mut needs = avg.unwrap_or(Duration::MAX);
-        // All together, unless only one may fetch it.
-        if waited && !self.no_share.contains(&piece) {
-            let all = self.strangers_bring(self.missing(piece, info));
-            needs = needs.min(Duration::try_from_secs_f64(all).unwrap_or(Duration::MAX));
+        // Unless it is shared a take-over starts the piece anew.
+        let chunks = match info.shared {
+            true => self.missing(piece, info),
+            false => self.chunks.get_lengths().chunks_per_piece(piece),
+        };
+        e.eta.saturating_duration_since(now) >= self.needed(piece, chunks, avg, waited)
+    }
+
+    /// How long an ordinary peer needs for so many chunks of the piece at its mean piece time, or
+    /// if a reader waits on it all of them together, unless only one may fetch it.
+    fn needed(
+        &self,
+        piece: ValidPieceIndex,
+        chunks: u32,
+        avg: Option<Duration>,
+        waited: bool,
+    ) -> Duration {
+        let n = self.chunks.get_lengths().chunks_per_piece(piece).max(1);
+        let alone = avg.map_or(Duration::MAX, |a| a * chunks / n);
+        if !waited || self.no_share.contains(&piece) {
+            return alone;
         }
-        e.eta.saturating_duration_since(now) >= needs
+        let all = Duration::try_from_secs_f64(self.strangers_bring(chunks));
+        alone.min(all.unwrap_or(Duration::MAX))
     }
 
     /// Pieces asked of `peer` that it has not brought, but for `piece`.
@@ -965,17 +986,8 @@ impl PieceTracker {
         let Some(left) = info.whole_left() else {
             return true;
         };
-        let missing = self.missing(piece, info);
-        if !self.no_share.contains(&piece) && self.strangers_bring(missing) < left.as_secs_f64() {
-            return true;
-        }
-        match avg {
-            Some(avg) => {
-                let n = self.chunks.get_lengths().chunks_per_piece(piece).max(1);
-                avg * missing / n < left
-            }
-            None => left > HELPER_IDLE,
-        }
+        avg.is_none() && left > HELPER_IDLE
+            || self.needed(piece, self.missing(piece, info), avg, true) < left
     }
 
     /// `peer`, helping with `piece`, should put it before all else it was asked: it sends whole
@@ -1055,9 +1067,7 @@ impl PieceTracker {
 
         // A waited piece whose holder does not count.
         let lapsed = req.waited_pieces.iter().copied().find(|p| {
-            self.lapsed(*p, req.peer, req.peer_avg_time, true)
-                && (req.peer_has_piece)(*p)
-                && (req.can_steal)(*p)
+            self.lapsed(*p, req.peer, req.peer_avg_time, true) && (req.peer_has_piece)(*p)
         });
         if let Some(piece) = lapsed {
             return self.take_from_holder(piece, req.peer);
@@ -1151,7 +1161,6 @@ impl PieceTracker {
         // First check priority pieces that aren't already downloaded or in-flight
         let held: Vec<_> = (self.inflight.keys().copied())
             .filter(|p| self.lapsed(*p, req.peer, req.peer_avg_time, false))
-            .filter(|p| (req.can_steal)(*p))
             .collect();
         for piece in &mut req.priority_pieces {
             if !(req.peer_has_piece)(piece) {
