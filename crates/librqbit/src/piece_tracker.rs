@@ -1269,7 +1269,7 @@ impl PieceTracker {
         let (piece, old_peer, _) = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.peer != req.peer)
+            .filter(|(_, info)| info.peer != req.peer && !self.whole.contains_key(&info.peer))
             .filter(|(p, _)| (req.peer_has_piece)(**p))
             .filter(|(_, info)| info.whole_left().is_none_or(|left| left > my_avg))
             .map(|(p, info)| {

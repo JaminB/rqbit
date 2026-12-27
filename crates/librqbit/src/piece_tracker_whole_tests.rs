@@ -372,6 +372,22 @@ fn a_helping_lender_keeps_nobody_out() {
     assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
 }
 
+/// A lender's piece that lapsed is taken in its turn, not before what is queued ahead of it.
+#[test]
+fn a_lapsed_piece_is_not_stolen_out_of_turn() {
+    let (mut t, fi) = tracker(8);
+    fast(&mut t);
+    let two = p(&t, 2);
+    t.reserve_piece(two, LENDER);
+    ask(&mut t, 2, LENDER);
+    pass(&mut t, 5_000 * MS);
+    let r = acq(&mut t, &fi, peer(1), &[], Some(100 * MS));
+    assert!(
+        matches!(r, AcquireResult::Reserved(x) if x.get() == 0),
+        "{r:?}"
+    );
+}
+
 /// Beside strangers that deliver it proves itself on the last piece in line, one at a time, and
 /// helps with none; then it comes to the front. Alone it starts there. Gone, it begins anew.
 #[test]
