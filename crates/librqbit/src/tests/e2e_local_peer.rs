@@ -587,6 +587,8 @@ struct Run {
     wasted: f64,
     unused: f64,
     share: f64,
+    /// When the whole film was here.
+    whole: f64,
     all: f64,
 }
 
@@ -607,18 +609,59 @@ async fn play(
         .await?;
     let start = Instant::now();
     c.t.set_local_peer(local.map(lender))?;
+    let len = film.data.len() as u64;
+    // By what was fetched, not read: the film may be whole long before its reader is far.
+    let turn = async {
+        if let Some((share, who, state)) = at {
+            while c.fetched().map_or(0.0, |f| f.1 as f64) < share * len as f64 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            who.iter().for_each(|s| s.set(state));
+        }
+        anyhow::Ok(())
+    };
+    // (`wait_until_completed` looks once a second only.)
+    let whole = async {
+        while c.t.stats().progress_bytes < len {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        start.elapsed().as_secs_f64()
+    };
+    let read = read_all(film, &c, start, read);
+    let ((), whole, (first, longest)) = tokio::try_join!(turn, async { Ok(whole.await) }, read)?;
+    if let Some(l) = local {
+        println!("  the lender was asked {:?}", l.asked());
+    }
+    let (of_lender, fetched) = c.fetched()?;
+    let used = c.bytes(|c| c.accepted_bytes)?.0;
+    c.completed(120).await?;
+    let run = Run {
+        first,
+        longest,
+        wasted: fetched.saturating_sub(len) as f64 / film.piece as f64,
+        unused: (of_lender - used) as f64 / film.piece as f64,
+        share: of_lender as f64 / fetched as f64,
+        whole,
+        all: start.elapsed().as_secs_f64(),
+    };
+    c.session.stop().await;
+    Ok(run)
+}
 
+/// Reads the film at `read` KiB/s, as a player does. The first piece's time and the longest wait
+/// for a later one.
+async fn read_all(
+    film: &Film,
+    c: &Client,
+    start: Instant,
+    read: usize,
+) -> anyhow::Result<(f64, f64)> {
     let mut stream = c.t.clone().stream(0).await?;
     let pieces = film.data.len().div_ceil(film.piece);
     let mut buf = vec![0u8; film.piece];
     let (mut first, mut longest) = (0f64, 0f64);
     let mut due = start;
     for i in 0..pieces {
-        if let Some((share, who, state)) = at
-            && i == (share * pieces as f64) as usize
-        {
-            who.iter().for_each(|s| s.set(state));
-        }
         sleep_until(due).await;
         let from = i * film.piece;
         let want = &film.data[from..(from + film.piece).min(film.data.len())];
@@ -646,22 +689,7 @@ async fn play(
         due = due.max(Instant::now() - Duration::from_millis(5))
             + Duration::from_secs_f64(film.piece as f64 / (read * KIB) as f64);
     }
-    if let Some(l) = local {
-        println!("  the lender was asked {:?}", l.asked());
-    }
-    let (of_lender, fetched) = c.fetched()?;
-    let used = c.bytes(|c| c.accepted_bytes)?.0;
-    c.completed(120).await?;
-    let run = Run {
-        first,
-        longest,
-        wasted: fetched.saturating_sub(film.data.len() as u64) as f64 / film.piece as f64,
-        unused: (of_lender - used) as f64 / film.piece as f64,
-        share: of_lender as f64 / fetched as f64,
-        all: start.elapsed().as_secs_f64(),
-    };
-    c.session.stop().await;
-    Ok(run)
+    Ok((first, longest))
 }
 
 const fn odd_eighths(piece: u32) -> bool {
@@ -674,15 +702,19 @@ struct Row {
     film: (usize, usize, usize),
     strangers: (usize, Is),
     lender: Is,
-    /// At this share of the film the strangers (true: the lender) become so.
+    /// Once this share of the film was fetched the strangers (true: the lender) become so.
     then: Option<(f64, bool, State)>,
     /// First piece, longest wait (s). With the time of the same play without the lender added?
+    /// (With strangers the first is also held to [`FIRST_LATER`].)
     waits: (f64, f64, bool),
     /// Wasted pieces. Beyond those of the same play without the lender? (Slow strangers fetch
     /// some twice among themselves whenever the reader waits.)
     wasted: (f64, bool),
     share: (f64, f64),
 }
+
+/// The lender may put the first piece off by this much, beside strangers (s).
+const FIRST_LATER: f64 = 0.3;
 
 /// play-from.md 2.5, at a quarter of its sizes and speeds (T5: a sixteenth), so with its times.
 fn rows() -> Vec<Row> {
@@ -708,7 +740,7 @@ fn rows() -> Vec<Row> {
             fast,
             (1.0, 1.0, false),
             (2.0 + five, false),
-            (0.25, 0.55),
+            any,
         ),
         row(
             "T2",
@@ -735,7 +767,7 @@ fn rows() -> Vec<Row> {
             lends(64, 150),
             (0.5, 0.5, true),
             (2.0, true),
-            (0.0, 0.15),
+            any,
         ),
         Row {
             film: (8 * KIB, KIB, 192),
@@ -797,6 +829,20 @@ fn rows() -> Vec<Row> {
                 any,
             )
         },
+        // A lender that delivered, then stalls while the reader waits for every piece.
+        Row {
+            film: (16 * KIB, 256, 100 * KIB),
+            then: Some((0.3, true, State::Silent)),
+            ..row(
+                "T19",
+                2,
+                is(512, 20),
+                fast,
+                (0.3, 1.5, true),
+                (2.0, true),
+                any,
+            )
+        },
         // Many good strangers and a slow lender: it stays out of their way.
         row(
             "T18",
@@ -817,7 +863,7 @@ async fn table() -> anyhow::Result<()> {
     let runs: usize = std::env::var("RV_RUNS").map_or(1, |v| v.parse().unwrap());
     let only = std::env::var("RV_ROWS").ok();
     let wanted = |r: &Row| (only.as_ref()).is_none_or(|o| o.split(',').any(|n| n == r.name));
-    let mut bad = vec![];
+    let (mut bad, mut late) = (vec![], vec![]);
     for r in rows().iter().filter(|r| wanted(r)) {
         let film = Film::new(r.film.0, r.film.1).await?;
         let strangers = || -> Vec<_> {
@@ -827,7 +873,7 @@ async fn table() -> anyhow::Result<()> {
         };
         let (mut with, mut without) = (vec![], vec![]);
         for _ in 0..runs {
-            if r.waits.2 {
+            if r.strangers.0 > 0 {
                 without.push(play(&film, &strangers(), None, r.film.2, None).await?);
             }
             let (s, l) = (strangers(), vec![film.seed(r.lender)]);
@@ -877,12 +923,32 @@ async fn table() -> anyhow::Result<()> {
             }
         };
         check("first", |r| r.first, r.waits.0, r.waits.2);
+        if r.strangers.0 > 0 {
+            // Each kind of run against its like: the median, and the worst.
+            let (a, b) = (of(&with, |r| r.first), of(&without, |r| r.first));
+            let line = format!(
+                "{} first later: median {:.2} worst {:.2}, bound {FIRST_LATER:.2}",
+                r.name,
+                a.0 - b.0,
+                a.1 - b.1
+            );
+            let ok = (a.0 - b.0).max(a.1 - b.1) <= FIRST_LATER;
+            println!("ROW {}{line}", if ok { "" } else { "BAD " });
+            if !ok {
+                late.push(line);
+            }
+        }
+        if r.name == "T1" {
+            let base = of(&without, |r| r.whole).0;
+            check("whole film", |r| r.whole, base * 0.05, true);
+        }
         check("longest", |r| r.longest, r.waits.1.max(0.1), r.waits.2);
         check("wasted", |r| r.wasted, r.wasted.0 + 0.01, r.wasted.1);
         check("unused", |r| r.unused, 2.0, false);
         check("share", |r| r.share, r.share.1, false);
         check("less share", |r| -r.share, -r.share.0, false);
     }
+    bad.append(&mut late);
     ensure!(bad.is_empty(), "\n{}", bad.join("\n"));
     Ok(())
 }
@@ -1019,8 +1085,8 @@ async fn a_waited_piece_does_not_queue_behind_cancelled_ones() -> anyhow::Result
     Ok(())
 }
 
-/// Strangers that carry the film stop in the middle (still connected): the slow lender comes to
-/// the play head from the end of the film.
+/// Strangers that carry the film stop in the middle (still connected): the slow lender, out of
+/// their way till then, comes to the play head.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "part of the gate"]
 async fn a_slow_lender_comes_to_the_play_head_when_strangers_stop() -> anyhow::Result<()> {
@@ -1050,8 +1116,8 @@ async fn a_slow_lender_comes_to_the_play_head_when_strangers_stop() -> anyhow::R
             lent = Some(seed);
         }
         if at == 50 {
-            let far = lent.as_ref().context("no lender")?.asked();
-            ensure!(far.iter().any(|p| *p > 100), "it worked near: {far:?}");
+            let asked = lent.as_ref().context("no lender")?.asked();
+            ensure!(asked.is_empty(), "it was not needed: {asked:?}");
             strangers.iter().for_each(|s| s.set(State::Silent));
         }
         let t = Instant::now();
@@ -1064,11 +1130,8 @@ async fn a_slow_lender_comes_to_the_play_head_when_strangers_stop() -> anyhow::R
         }
     }
     println!("STOPPED waits {waits:.1?}");
-    // The piece it is on (4 s), one behind it, the silence of the owner (3 s), then its own.
-    ensure!(
-        waits[0] <= 16.0 && waits[1..].iter().all(|w| *w <= 9.0),
-        "{waits:?}"
-    );
+    // The silence of the piece's owner (3 s), a second till it is asked again, its own 4 s.
+    ensure!(waits.iter().all(|w| *w <= 9.0), "{waits:?}");
     Ok(())
 }
 

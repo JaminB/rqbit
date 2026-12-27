@@ -1647,6 +1647,12 @@ impl PeerHandler {
                     }
                     AcquireResult::Helping(piece) => {
                         debug!("helping with piece {}", piece);
+                        // Its chunks would queue behind all we asked before.
+                        if waited.contains(&piece) && pieces.is_held_up(piece, self.addr) {
+                            for p in pieces.leave_unwaited(self.addr, &waited) {
+                                live.cancel_inflight_requests_for_piece(p);
+                            }
+                        }
                         Ok(Some((piece, true)))
                     }
                     AcquireResult::NoneAvailable => Ok(None),
@@ -1861,6 +1867,10 @@ impl PeerHandler {
                     live.cancel_inflight_requests_for_piece(p);
                 }
             });
+        if self.local.is_some() {
+            // What it left is free for the others.
+            self.state.notify_new_pieces();
+        }
         Ok(Some(to))
     }
 

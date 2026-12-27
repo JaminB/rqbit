@@ -114,14 +114,21 @@ fn owns(t: &PieceTracker, piece: u32) -> Option<PeerHandle> {
     t.get_inflight(p(t, piece)).map(|i| i.peer)
 }
 
+/// The lender brought a piece before.
+fn proven(t: &mut PieceTracker) {
+    t.whole.get_mut(&LENDER).unwrap().proven = true;
+}
+
 /// 1 MiB pieces at 20 MiB/s.
 fn fast(t: &mut PieceTracker) {
     t.declare_whole(LENDER, 50 * MS, 50 * MS);
+    proven(t);
 }
 
 /// 1 MiB pieces at 16 s each.
 fn slow(t: &mut PieceTracker) {
     t.declare_whole(LENDER, 16_000 * MS, 16_000 * MS);
+    proven(t);
 }
 
 /// A slow stranger owns piece 0 and brings 100 KiB/s; it is not waited on. The lender leaves it
@@ -223,6 +230,7 @@ fn a_piece_nearly_here_is_not_taken_over() {
 fn a_silent_lender_keeps_its_piece_until_it_is_due() {
     let (mut t, fi) = tracker(1);
     t.declare_whole(LENDER, 4_000 * MS, 4_000 * MS);
+    proven(&mut t);
     acq(&mut t, &fi, LENDER, &[], None);
     ask(&mut t, 0, LENDER);
     pass(&mut t, 3_500 * MS); // past HELPER_IDLE; 0.5 s to go
@@ -334,14 +342,13 @@ fn slow_takes(per_sec: u32, waited: &[u32], stopped_ms: u32) -> Option<u32> {
     }
 }
 
-/// It takes pieces from the end while the strangers bring them sooner, also when a reader waits a
-/// moment for one of theirs.
+/// It takes nothing from the queue while the strangers bring pieces sooner, also when a reader
+/// waits a moment for one of theirs.
 #[test]
-fn a_slow_lender_works_from_the_end_while_strangers_deliver() {
-    // (Of a file the last piece goes first, then the rest in order.)
-    assert_eq!(slow_takes(40, &[], 0), Some(62));
-    assert_eq!(slow_takes(40, &[1], 900), Some(62));
-    assert_eq!(slow_takes(40, &[], 2_000), Some(62));
+fn a_slow_lender_stays_out_while_strangers_deliver() {
+    assert_eq!(slow_takes(40, &[], 0), None);
+    assert_eq!(slow_takes(40, &[1], 900), None);
+    assert_eq!(slow_takes(40, &[], 2_000), None);
 }
 
 /// It takes the next piece when they are slower than it, bring nothing, or stopped: with a reader
@@ -354,15 +361,6 @@ fn a_slow_lender_comes_to_the_play_head_when_strangers_do_not_deliver() {
     assert_eq!(slow_takes(40, &[], 6_000), Some(1));
 }
 
-/// It takes nothing when they have everything before it has a piece: 4032 chunks in 16 s.
-#[test]
-fn a_slow_lender_stays_out_when_strangers_have_the_rest_first() {
-    assert_eq!(slow_takes(240, &[], 0), Some(62));
-    assert_eq!(slow_takes(300, &[], 0), None);
-    // Not when they stop.
-    assert_eq!(slow_takes(300, &[1], 1_100), Some(1));
-}
-
 /// Before anything is measured it leaves the next pieces to strangers that just started on one,
 /// not to silent ones, nor to those that hold nothing (they choke us).
 #[test]
@@ -370,39 +368,16 @@ fn a_slow_lender_gives_new_strangers_a_moment() {
     let (mut t, fi) = tracker(64);
     slow(&mut t);
     let take = |t: &mut PieceTracker| match acq(t, &fi, LENDER, &[], None) {
-        AcquireResult::Reserved(x) => x.get(),
+        AcquireResult::Reserved(x) => Some(x.get()),
+        AcquireResult::NoneAvailable => None,
         r => panic!("{r:?}"),
     };
-    assert_eq!(take(&mut t), 0, "it is alone");
+    assert_eq!(take(&mut t), Some(0), "it is alone");
     acq(&mut t, &fi, peer(1), &[], None);
     ask(&mut t, 1, peer(1));
-    assert_eq!(take(&mut t), 62);
+    assert_eq!(take(&mut t), None);
     pass(&mut t, 3_100 * MS);
-    assert_eq!(take(&mut t), 2);
-}
-
-/// A stranger takes the next piece back from a slow lender that has brought nothing of it, if it
-/// is faster by its own pace: not unmeasured, and not from a lender nearly done.
-#[test]
-fn a_faster_stranger_takes_the_next_piece_back() {
-    // Its pace in ms a chunk (0: unknown), after how long; the lender has 16 s to go.
-    let run = |pace: u32, after: u32| {
-        let (mut t, fi) = tracker(64);
-        slow(&mut t);
-        acq(&mut t, &fi, LENDER, &[], None);
-        ask(&mut t, 0, LENDER);
-        acq(&mut t, &fi, peer(1), &[], None);
-        ask(&mut t, 1, peer(1));
-        pass(&mut t, after * MS);
-        if let Some(n) = after.checked_div(pace) {
-            bring(&mut t, 1, 0..n, peer(1));
-        }
-        matches!(acq(&mut t, &fi, peer(1), &[], None), AcquireResult::Stolen { piece, .. } if piece.get() == 0)
-    };
-    assert!(run(100, 1_000), "6.4 s against 15");
-    assert!(!run(0, 1_000), "unknown");
-    assert!(!run(300, 1_000), "19 s against 15");
-    assert!(!run(200, 4_000), "12.8 s against 12");
+    assert_eq!(take(&mut t), Some(2));
 }
 
 /// The rate is known a moment after the start.
@@ -432,6 +407,66 @@ fn a_late_lender_is_helped_soon() {
     pass(&mut t, 100 * MS);
     let r = acq(&mut t, &fi, peer(1), &[0], None);
     assert!(matches!(r, AcquireResult::Helping(_)), "{r:?}");
+}
+
+/// Until it brought something its word holds nobody back: a waited piece takes helpers at once,
+/// and the rest of what they were asked makes way.
+#[test]
+fn a_lender_that_never_brought_anything_is_helped_at_once() {
+    let (mut t, fi) = tracker(64);
+    t.declare_whole(LENDER, 50 * MS, 50 * MS);
+    acq(&mut t, &fi, LENDER, &[], None);
+    ask(&mut t, 0, LENDER);
+    acq(&mut t, &fi, peer(1), &[], None);
+    ask(&mut t, 1, peer(1));
+    let r = acq(&mut t, &fi, peer(1), &[0], None);
+    assert!(
+        matches!(r, AcquireResult::Helping(x) if x.get() == 0),
+        "{r:?}"
+    );
+    let zero = p(&t, 0);
+    assert!(t.is_held_up(zero, peer(1)) && !t.is_held_up(zero, LENDER));
+    assert_eq!(t.leave_unwaited(peer(1), &[zero]), [p(&t, 1)]);
+    assert_eq!(
+        owns(&t, 1),
+        Some(peer(1)),
+        "an ordinary peer walks it again later"
+    );
+}
+
+/// The pieces a lender leaves for a waited one are given back: the next waited piece comes before
+/// them.
+#[test]
+fn a_lender_does_not_return_to_what_it_left() {
+    let (mut t, fi) = tracker(64);
+    slow(&mut t);
+    for i in 0..2 {
+        acq(&mut t, &fi, peer(1), &[], None);
+        ask(&mut t, i, peer(1));
+    }
+    pass(&mut t, 3_100 * MS);
+    // The strangers are silent. It has 2 on the way and set out on 3; nobody waits on them.
+    acq(&mut t, &fi, LENDER, &[], None);
+    acq(&mut t, &fi, LENDER, &[], None);
+    let left: Vec<_> = (0..64).filter(|i| owns(&t, *i) == Some(LENDER)).collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    ask(&mut t, left[0], LENDER);
+    let (w, current) = (p(&t, 0), p(&t, left[1]));
+    assert_eq!(
+        t.switch_to_help(&[w], LENDER, |_| true, current, None),
+        Some(w)
+    );
+    assert_eq!(t.leave_unwaited(LENDER, &[w]).len(), 2);
+    assert!(left.iter().all(|i| owns(&t, *i).is_none()));
+    ask(&mut t, 0, LENDER);
+    bring(&mut t, 0, 0..N, LENDER);
+    t.take_inflight(w);
+    t.mark_piece_hash_ok(w);
+    let r = acq(&mut t, &fi, LENDER, &[1], None);
+    assert!(
+        matches!(r, AcquireResult::Helping(x) if x.get() == 1),
+        "{r:?}"
+    );
 }
 
 /// A fast lender is always near.
