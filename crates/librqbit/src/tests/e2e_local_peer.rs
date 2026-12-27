@@ -1438,6 +1438,73 @@ async fn a_lender_goes_on_once_it_proved_itself() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "disable-upload")]
+impl Client {
+    fn state_of(&self, peer: SocketAddr) -> Option<&'static str> {
+        let all = self.t.live()?.per_peer_stats_snapshot(PeerStatsFilter {
+            state: PeerStatsFilterState::All,
+        });
+        all.peers.get(&peer.to_string()).map(|p| p.state)
+    }
+}
+
+/// A film nothing is wanted of, its one peer let go: a new stream calls that peer back, also if the
+/// peer is looked at between the two steps of `ManagedTorrent::stream`. With upload off:
+/// `cargo test --features disable-upload`.
+#[cfg(feature = "disable-upload")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_stream_calls_back_a_peer_let_go() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(KIB, 256).await?;
+    let mut hung = vec![];
+    for local in [true, false] {
+        let o = SessionOptions {
+            disable_upload: true,
+            ..Default::default()
+        };
+        let c = Arc::new(film.client(film.torrent.clone(), vec![], o).await?);
+        c.session
+            .update_only_files(&c.t, &Default::default())
+            .await?;
+        let seed = film.seed(lends(5 * KIB, 2));
+        let peer = if local {
+            c.t.set_local_peer(Some(lender(&seed)))?;
+            LOCAL_PEER
+        } else {
+            let addr = seed.listen().await?;
+            let live = c.t.live().context("not live")?;
+            ensure!(live.add_peer_if_not_seen(addr)?);
+            addr
+        };
+        let let_go = || c.state_of(peer) == Some("not needed");
+        wait_for("the peer let go", 10, let_go).await?;
+        let (seen, watched) = (Arc::new(AtomicU32::new(0)), Arc::downgrade(&c));
+        let calls = seen.clone();
+        let between = move || {
+            calls.fetch_add(1, SeqCst);
+            // Until whoever connects it has looked at it, if it was called back already.
+            let c = watched.upgrade().unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while c.state_of(peer) != Some("not needed") && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let streams = c.t.live().context("not live")?.streams.clone();
+        ensure!(streams.between.set(Box::new(between)).is_ok());
+        let mut stream = c.t.clone().stream(0).await?;
+        ensure!(seen.load(SeqCst) == 1);
+        let mut buf = vec![0u8; film.piece];
+        match timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await {
+            Ok(r) => ensure!(r? == buf.len() && buf == film.data[..film.piece]),
+            Err(_) => hung.push((peer, c.state_of(peer))),
+        }
+        drop(stream);
+        c.session.stop().await;
+    }
+    ensure!(hung.is_empty(), "nothing came of {hung:?}");
+    Ok(())
+}
+
 /// The lender's share of what comes in each second, T1's peers and a film ten times as long.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement"]

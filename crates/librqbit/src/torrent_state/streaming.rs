@@ -57,6 +57,9 @@ impl StreamState {
 pub(crate) struct TorrentStreams {
     next_stream_id: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
+    /// Called between a new stream's being noted and its peers' being called back.
+    #[cfg(test)]
+    pub(crate) between: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl TorrentStreams {
@@ -391,7 +394,8 @@ impl ManagedTorrent {
             torrent: self,
             metadata,
         };
-        s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
+        // Noted before the peers are called back: one looked at in between would be let go again for
+        // want of a stream, and nothing would call it back.
         streams.streams.insert(
             s.stream_id,
             StreamState {
@@ -402,6 +406,11 @@ impl ManagedTorrent {
                 file_abs_offset: fd_offset,
             },
         );
+        #[cfg(test)]
+        if let Some(f) = streams.between.get() {
+            f();
+        }
+        s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
 
         debug!(stream_id = s.stream_id, file_id, "started stream");
 
