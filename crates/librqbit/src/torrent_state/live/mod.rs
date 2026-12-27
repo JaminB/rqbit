@@ -1805,6 +1805,13 @@ impl PeerHandler {
     /// Its unserved requests of its own unwaited pieces are cancelled (and asked again later): the
     /// waited chunks would queue behind them at the peer.
     fn switch_to_help(&self, current: ValidPieceIndex) -> crate::Result<Option<ValidPieceIndex>> {
+        // A fast local peer has all it was asked in a moment: cancelling would throw that away,
+        // its blocks being in the pipe already. It helps when it is done.
+        if self.local_pace().is_some_and(|p| {
+            p.all_under_way(self.state.lengths.default_piece_length()) < Duration::from_secs(1)
+        }) {
+            return Ok(None);
+        }
         let waited: Vec<ValidPieceIndex> = self
             .state
             .streams
@@ -1995,6 +2002,12 @@ impl PeerHandler {
                         length: chunk.size,
                     };
 
+                    if self.local.is_some() && !helping {
+                        if let Some(w) = aframe!(self.wait_for_slot_or_reader(next)).await? {
+                            switch_to = Some(w);
+                            break 'piece;
+                        }
+                    }
                     aframe!(self.wait_for_request_slot()).await;
 
                     self.state
@@ -2494,6 +2507,26 @@ impl PeerHandler {
                     })
                     .ok();
             });
+    }
+
+    /// A local peer's slots come free a whole piece at a time: wait for one, or for a read that
+    /// starts waiting on a piece it could help with (then that piece).
+    async fn wait_for_slot_or_reader(
+        &self,
+        current: ValidPieceIndex,
+    ) -> crate::Result<Option<ValidPieceIndex>> {
+        loop {
+            let reader = self.state.new_pieces_notify.notified();
+            if let Some(w) = self.switch_to_help(current)? {
+                return Ok(Some(w));
+            }
+            tokio::select! {
+                _ = self.wait_for_request_slot() => return Ok(None),
+                _ = reader => {}
+                // Its owner may become slow, or be known to be, later.
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
     }
 
     /// What a local peer declares.

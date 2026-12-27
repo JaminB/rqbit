@@ -57,6 +57,11 @@ impl LocalPace {
         self.each(piece_len) + self.round_trip
     }
 
+    /// The bytes of all pieces that may be on their way at once.
+    pub(crate) fn all_under_way(&self, piece_len: u32) -> Duration {
+        self.each(piece_len) * (MAX_AHEAD + 1)
+    }
+
     /// Chunk requests to keep out: one piece, and one chunk of each piece it should fetch next.
     /// The next pieces are asked when one arrives, so as many must be on their way as fit in the
     /// round trip, or the path is idle between pieces.

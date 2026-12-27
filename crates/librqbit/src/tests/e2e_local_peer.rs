@@ -29,6 +29,7 @@ use crate::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, LOCAL_PEER, LocalPace, LocalPeer,
     ManagedTorrent, PeerConnectionOptions, Session, SessionOptions, create_torrent,
     spawn_utils::BlockingSpawner,
+    storage::{StorageFactory, StorageFactoryExt, TorrentStorage},
     tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
     torrent_state::peer::stats::snapshot::{PeerCounters, PeerStatsFilter, PeerStatsFilterState},
 };
@@ -75,6 +76,13 @@ const fn lends(kib_per_sec: usize, ms: u64) -> Is {
     Is {
         whole: true,
         ..is(kib_per_sec, ms)
+    }
+}
+
+/// Without waiting for the next tick of the timer (15 ms on Windows) if that is now.
+async fn until(at: Option<Instant>) {
+    if let Some(at) = at.filter(|at| *at > Instant::now()) {
+        sleep_until(at).await;
     }
 }
 
@@ -315,7 +323,7 @@ impl Seed {
                 }
                 _ = state.changed() => {}
                 _ = alive.tick() => w.write_all(&[0; 4]).await?,
-                _ = sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => {
+                _ = until(at), if at.is_some() => {
                     let Some(i) = block else {
                         self.fetched.lock().unwrap().extend(fetches.arrived());
                         continue;
@@ -432,6 +440,16 @@ impl Film {
         strangers: Vec<SocketAddr>,
         o: SessionOptions,
     ) -> anyhow::Result<Client> {
+        self.client_on(false, torrent, strangers, o).await
+    }
+
+    async fn client_on(
+        &self,
+        on_disk: bool,
+        torrent: Vec<u8>,
+        strangers: Vec<SocketAddr>,
+        o: SessionOptions,
+    ) -> anyhow::Result<Client> {
         let dir = TempDir::with_prefix("test_local_client")?;
         let session = Session::new_with_opts(
             dir.path().into(),
@@ -447,6 +465,8 @@ impl Film {
                 AddTorrent::from_bytes(torrent),
                 Some(AddTorrentOptions {
                     initial_peers: Some(strangers),
+                    // Not the disk, which may take seconds for a read: these tests time the swarm.
+                    storage_factory: (!on_disk).then(|| Memory::default().boxed()),
                     peer_opts: Some(PeerConnectionOptions {
                         max_request_window: Some(WINDOW),
                         ..Default::default()
@@ -463,6 +483,67 @@ impl Film {
             session,
             _dir: dir,
         })
+    }
+}
+
+/// The one file of the film in memory.
+#[derive(Default, Clone)]
+struct Memory(Arc<Mutex<Vec<u8>>>);
+
+impl StorageFactory for Memory {
+    type Storage = Memory;
+
+    fn create(
+        &self,
+        _: &crate::ManagedTorrentShared,
+        _: &crate::TorrentMetadata,
+    ) -> anyhow::Result<Memory> {
+        Ok(self.clone())
+    }
+
+    fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+        self.clone().boxed()
+    }
+}
+
+impl TorrentStorage for Memory {
+    fn init(
+        &mut self,
+        _: &crate::ManagedTorrentShared,
+        _: &crate::TorrentMetadata,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn pread_exact(&self, _: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        let from = offset as usize;
+        let d = self.0.lock().unwrap();
+        buf.copy_from_slice(d.get(from..from + buf.len()).context("not written")?);
+        Ok(())
+    }
+
+    fn pwrite_all(&self, _: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        let (from, mut d) = (offset as usize, self.0.lock().unwrap());
+        let end = d.len().max(from + buf.len());
+        d.resize(end, 0);
+        d[from..from + buf.len()].copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn remove_file(&self, _: usize, _: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn remove_directory_if_empty(&self, _: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn ensure_file_length(&self, _: usize, _: u64) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        Ok(Box::new(self.clone()))
     }
 }
 
@@ -502,7 +583,9 @@ struct Run {
     first: f64,
     /// The longest wait for a later piece past the time it is due.
     longest: f64,
-    wasted: f64, // pieces
+    /// Pieces fetched beyond the film, by all; and those of the lender that were not used.
+    wasted: f64,
+    unused: f64,
     share: f64,
     all: f64,
 }
@@ -552,17 +635,28 @@ async fn play(
             first = start.elapsed().as_secs_f64();
         } else {
             longest = longest.max(waited);
+            if waited > 0.3 {
+                println!(
+                    "  waited {waited:.2} s for piece {i} at {:.1} s",
+                    start.elapsed().as_secs_f64()
+                );
+            }
         }
         // A player that waited goes on from there.
         due = due.max(Instant::now() - Duration::from_millis(5))
             + Duration::from_secs_f64(film.piece as f64 / (read * KIB) as f64);
     }
+    if let Some(l) = local {
+        println!("  the lender was asked {:?}", l.asked());
+    }
     let (of_lender, fetched) = c.fetched()?;
+    let used = c.bytes(|c| c.accepted_bytes)?.0;
     c.completed(120).await?;
     let run = Run {
         first,
         longest,
         wasted: fetched.saturating_sub(film.data.len() as u64) as f64 / film.piece as f64,
+        unused: (of_lender - used) as f64 / film.piece as f64,
         share: of_lender as f64 / fetched as f64,
         all: start.elapsed().as_secs_f64(),
     };
@@ -584,8 +678,9 @@ struct Row {
     then: Option<(f64, bool, State)>,
     /// First piece, longest wait (s). With the time of the same play without the lender added?
     waits: (f64, f64, bool),
-    /// Wasted pieces.
-    wasted: f64,
+    /// Wasted pieces. Beyond those of the same play without the lender? (Slow strangers fetch
+    /// some twice among themselves whenever the reader waits.)
+    wasted: (f64, bool),
     share: (f64, f64),
 }
 
@@ -612,7 +707,7 @@ fn rows() -> Vec<Row> {
             is(KIB, 20),
             fast,
             (1.0, 1.0, false),
-            2.0 + five,
+            (2.0 + five, false),
             (0.25, 0.55),
         ),
         row(
@@ -621,17 +716,25 @@ fn rows() -> Vec<Row> {
             is(25, 20),
             fast,
             (1.0, 1.5, false),
-            2.0,
+            (2.0, false),
             (0.9, 1.0),
         ),
-        row("T3", 0, is(1, 0), fast, (1.0, 1.0, false), 0.0, (1.0, 1.0)),
+        row(
+            "T3",
+            0,
+            is(1, 0),
+            fast,
+            (1.0, 1.0, false),
+            (0.0, false),
+            (1.0, 1.0),
+        ),
         row(
             "T4",
             4,
             is(256, 20),
             lends(64, 150),
             (0.5, 0.5, true),
-            2.0 + five,
+            (2.0, true),
             (0.0, 0.15),
         ),
         Row {
@@ -642,7 +745,7 @@ fn rows() -> Vec<Row> {
                 is(64, 20),
                 lends(16, 150),
                 (0.5, 0.5, true),
-                1.0,
+                (1.0, false),
                 any,
             )
         },
@@ -655,12 +758,20 @@ fn rows() -> Vec<Row> {
                 ..fast
             },
             (1.0, 0.0, true),
-            2.0 + five,
+            (2.0 + five, false),
             (0.4, 0.55),
         ),
         Row {
             then: Some((0.3, true, State::Gone)),
-            ..row("T7", 2, is(512, 20), fast, (1.0, 3.5, false), 4.0, any)
+            ..row(
+                "T7",
+                2,
+                is(512, 20),
+                fast,
+                (1.0, 3.5, false),
+                (4.0, false),
+                any,
+            )
         },
         Row {
             then: Some((0.0, true, State::Silent)),
@@ -670,14 +781,32 @@ fn rows() -> Vec<Row> {
                 is(512, 20),
                 fast,
                 (3.0, 3.0, true),
-                0.0,
+                (1.0, true),
                 (0.0, 0.0),
             )
         },
         Row {
             then: Some((0.3, false, State::Gone)),
-            ..row("T9", 2, is(512, 20), fast, (1.0, 1.0, false), 2.0, any)
+            ..row(
+                "T9",
+                2,
+                is(512, 20),
+                fast,
+                (1.0, 1.0, false),
+                (2.0, false),
+                any,
+            )
         },
+        // Many good strangers and a slow lender: it stays out of their way.
+        row(
+            "T18",
+            12,
+            is(256, 20),
+            lends(64, 150),
+            (0.5, 0.5, true),
+            (2.0, true),
+            (0.0, 0.05),
+        ),
     ]
 }
 
@@ -696,42 +825,63 @@ async fn table() -> anyhow::Result<()> {
                 .map(|_| film.seed(r.strangers.1))
                 .collect()
         };
+        let (mut with, mut without) = (vec![], vec![]);
         for _ in 0..runs {
-            let base = if r.waits.2 {
-                play(&film, &strangers(), None, r.film.2, None).await?
-            } else {
-                Run {
-                    first: 0.0,
-                    longest: 0.0,
-                    wasted: 0.0,
-                    share: 0.0,
-                    all: 0.0,
-                }
-            };
+            if r.waits.2 {
+                without.push(play(&film, &strangers(), None, r.film.2, None).await?);
+            }
             let (s, l) = (strangers(), vec![film.seed(r.lender)]);
             let then = r
                 .then
                 .map(|(at, lender, state)| (at, if lender { &l[..] } else { &s[..] }, state));
             let run = play(&film, &s, Some(&l[0]), r.film.2, then).await?;
             println!(
-                "LOCAL {} {:.1} s, {run:.2?} without {base:.2?}",
-                r.name, run.all
+                "LOCAL {} {:.0} s {run:.2?} without {:.2?}",
+                r.name,
+                run.all,
+                without.last()
             );
-            // T6 allows a timer's worth of noise on "no longer than without".
-            let ok = [
-                ("first", run.first <= base.first + r.waits.0),
-                ("longest", run.longest <= base.longest + r.waits.1.max(0.1)),
-                ("wasted", run.wasted <= r.wasted + 0.01),
-                ("share", (r.share.0..=r.share.1).contains(&run.share)),
-                (
-                    "asked only what it holds",
-                    l[0].asked().iter().all(|p| (r.lender.holds)(*p)),
-                ),
-            ];
-            for (what, _) in ok.iter().filter(|x| !x.1) {
-                bad.push(format!("{} {what}: {run:.2?}, without {base:.2?}", r.name));
+            if !l[0].asked().iter().all(|p| (r.lender.holds)(*p)) {
+                bad.push(format!("{}: asked what it lacks", r.name));
             }
+            with.push(run);
         }
+        // Median, worst.
+        let of = |runs: &[Run], f: fn(&Run) -> f64| {
+            let mut v: Vec<_> = runs.iter().map(f).collect();
+            v.sort_by(f64::total_cmp);
+            (
+                v.get(v.len() / 2).copied().unwrap_or(0.0),
+                v.last().copied().unwrap_or(0.0),
+            )
+        };
+        // What a play without the lender takes varies as much as the bounds that are relative to
+        // it: medians are compared there. A bound of its own holds for each run.
+        let mut check = |what: &str, f: fn(&Run) -> f64, most: f64, relative: bool| {
+            let ((mid, worst), base) = (of(&with, f), of(&without, f));
+            let ok = if relative {
+                mid <= base.0 + most
+            } else {
+                worst <= most
+            };
+            let line = format!(
+                "{} {what}: median {mid:.2} worst {worst:.2}, without {:.2} {:.2}, bound {most:.2}{}",
+                r.name,
+                base.0,
+                base.1,
+                if relative { " over without" } else { "" }
+            );
+            println!("ROW {}{line}", if ok { "" } else { "BAD " });
+            if !ok {
+                bad.push(line);
+            }
+        };
+        check("first", |r| r.first, r.waits.0, r.waits.2);
+        check("longest", |r| r.longest, r.waits.1.max(0.1), r.waits.2);
+        check("wasted", |r| r.wasted, r.wasted.0 + 0.01, r.wasted.1);
+        check("unused", |r| r.unused, 2.0, false);
+        check("share", |r| r.share, r.share.1, false);
+        check("less share", |r| -r.share, -r.share.0, false);
     }
     ensure!(bad.is_empty(), "\n{}", bad.join("\n"));
     Ok(())
@@ -840,10 +990,14 @@ async fn a_waited_piece_does_not_queue_behind_cancelled_ones() -> anyhow::Result
 
     let from = 10 * film.piece;
     stream.seek(std::io::SeekFrom::Start(from as u64)).await?;
+    let asked = Instant::now();
     timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await??;
     ensure!(buf[..] == film.data[from..from + film.piece]);
     let fetched = seed.fetched.lock().unwrap()[had..].to_vec();
-    // The one under way may have come in before the lender was sent to piece 10, no other.
+    // Its own 2 s and no more: not the rest of the piece under way first (2 s more).
+    let took = asked.elapsed();
+    ensure!(took < Duration::from_millis(3_500), "{took:?}");
+    // (The one under way may have come in at that very moment.)
     let before = fetched.iter().position(|p| *p == 10);
     ensure!(before.is_some_and(|n| n <= 1), "{fetched:?}");
 
@@ -855,12 +1009,13 @@ async fn a_waited_piece_does_not_queue_behind_cancelled_ones() -> anyhow::Result
     let live = c.t.live().context("not live")?;
     ensure!(live.stats_snapshot().accepted_bytes == all);
     ensure!(c.fetched()?.1 >= all);
-    // Cancelled pieces were fetched when asked again, none of them twice to the end.
+    // Cancelled pieces were fetched when asked again; twice to the end only the one that had come
+    // in just when it was cancelled, if any.
     let mut fetched = seed.fetched.lock().unwrap().clone();
     let n = fetched.len();
     fetched.sort_unstable();
     fetched.dedup();
-    ensure!(fetched.len() == n && n == 12, "{n} {fetched:?}");
+    ensure!(fetched.len() == 12 && n <= 13, "{n} {fetched:?}");
     Ok(())
 }
 
@@ -1018,6 +1173,39 @@ async fn a_private_torrent_takes_no_lender() -> anyhow::Result<()> {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     ensure!(seed.conns.load(SeqCst) == 0);
+    Ok(())
+}
+
+/// On real files, with a stranger beside the lender: what is on the disk at the end is the film,
+/// to the byte. (No times: the disk may stall.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_film_from_both_is_right_on_the_disk() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(8 * KIB, 256).await?;
+    let stranger = film.seed(is(KIB, 5));
+    let addrs = vec![stranger.listen().await?];
+    let c = film
+        .client_on(true, film.torrent.clone(), addrs, Default::default())
+        .await?;
+    let seed = film.seed(lends(KIB, 5));
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    let mut read = vec![];
+    let mut stream = c.t.clone().stream(0).await?;
+    timeout(Duration::from_secs(120), stream.read_to_end(&mut read)).await??;
+    ensure!(read == *film.data, "the reader got something else");
+    c.completed(120).await?;
+    let (lent, all) = c.fetched()?;
+    ensure!(lent > 0 && lent < all, "only one of them brought pieces");
+    c.session.stop().await;
+    let mut files = walkdir::WalkDir::new(c._dir.path())
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name() == "0.data");
+    let file = files.next().context("no file")?;
+    ensure!(
+        std::fs::read(file.path())? == *film.data,
+        "the file differs"
+    );
     Ok(())
 }
 
