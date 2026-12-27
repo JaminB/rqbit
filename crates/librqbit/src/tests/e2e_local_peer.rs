@@ -11,7 +11,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering::SeqCst},
+        atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -499,9 +499,9 @@ impl Film {
     }
 }
 
-/// The one file of the film in memory. The write with this number (from 1; 0: none) takes 5 s.
+/// The one file of the film in memory. The first write at this offset (0: none) takes 5 s.
 #[derive(Default, Clone)]
-struct Memory(Arc<Mutex<Vec<u8>>>, Arc<AtomicU32>);
+struct Memory(Arc<Mutex<Vec<u8>>>, Arc<AtomicU64>);
 
 impl StorageFactory for Memory {
     type Storage = Memory;
@@ -536,8 +536,8 @@ impl TorrentStorage for Memory {
     }
 
     fn pwrite_all(&self, _: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
-        let left = |n: u32| n.checked_sub(1);
-        if self.1.fetch_update(SeqCst, SeqCst, left) == Ok(1) {
+        let slow = offset > 0 && self.1.compare_exchange(offset, 0, SeqCst, SeqCst).is_ok();
+        if slow {
             std::thread::sleep(Duration::from_secs(5));
         }
         let (from, mut d) = (offset as usize, self.0.lock().unwrap());
@@ -1201,9 +1201,13 @@ async fn a_slow_disk_is_not_a_silent_lender() -> anyhow::Result<()> {
     let _serial = SERIAL.lock().await;
     let film = Film::new(4 * KIB, KIB).await?;
     for slow_disk in [true, false] {
-        // 64 chunks a piece. The first and the last piece are fetched first: the fifth of piece 3.
+        // 64 chunks a piece, in the order 0, 3, 1, 2. The fifth of piece 1, which the lender is
+        // asked once it has delivered: a lender that never did is given no time.
+        let from = film.piece;
         let memory = Memory::default();
-        memory.1.store(if slow_disk { 69 } else { 0 }, SeqCst);
+        memory
+            .1
+            .store(if slow_disk { from + 64 * KIB } else { 0 } as u64, SeqCst);
         let c = film
             .client_on(
                 Some(memory),
@@ -1215,7 +1219,7 @@ async fn a_slow_disk_is_not_a_silent_lender() -> anyhow::Result<()> {
         // 0.5 s a piece, so late after 1.5 s.
         let seed = film.seed(lends(2 * KIB, 2));
         c.t.set_local_peer(Some(lender(&seed)))?;
-        let chunks = if slow_disk { 69 } else { 64 };
+        let chunks = if slow_disk { 2 * 64 + 5 } else { 2 * 64 };
         timeout(Duration::from_secs(10), async {
             while c.fetched().map_or(0, |f| f.0) < chunks * 16 * KIB as u64 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1226,18 +1230,17 @@ async fn a_slow_disk_is_not_a_silent_lender() -> anyhow::Result<()> {
             seed.set(State::Silent);
         }
         let stranger = film.seed(Is {
-            holds: |p| p == 3,
+            holds: |p| p == 1,
             ..is(2 * KIB, 0)
         });
         let live = c.t.live().context("not live")?;
         ensure!(live.add_peer_if_not_seen(stranger.listen().await?)?);
         let mut stream = c.t.clone().stream(0).await?;
-        let from = 3 * film.piece;
         stream.seek(std::io::SeekFrom::Start(from as u64)).await?;
         let mut buf = vec![0u8; film.piece];
         timeout(Duration::from_secs(9), stream.read_exact(&mut buf)).await??;
-        ensure!(buf[..] == film.data[from..]);
-        ensure!(seed.asked()[..2] == [0, 3], "{:?}", seed.asked());
+        ensure!(buf[..] == film.data[from..2 * from]);
+        ensure!(seed.asked()[..3] == [0, 3, 1], "{:?}", seed.asked());
         let (lent, all) = c.fetched()?;
         ensure!(stranger.conns.load(SeqCst) > 0, "it never connected");
         ensure!((all == lent) == slow_disk, "{} of the stranger", all - lent);
@@ -1457,7 +1460,7 @@ async fn a_slow_lender_brings_what_only_it_has() -> anyhow::Result<()> {
     let from = 100 * film.piece;
     stream.seek(std::io::SeekFrom::Start(from as u64)).await?;
     let mut buf = vec![0u8; film.piece];
-    // A second till it is asked, its own 4 s.
+    // A second till it is known that nobody else fetches it, one till it is asked, its own 4 s.
     timeout(Duration::from_secs(7), stream.read_exact(&mut buf))
         .await
         .with_context(|| format!("not in 7 s; asked {:?}", seed.asked()))??;

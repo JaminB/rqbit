@@ -711,6 +711,8 @@ pub struct PieceTracker {
     hashing: HashSet<ValidPieceIndex>,
     /// Peers that send whole pieces.
     whole: HashMap<PeerHandle, WholePeer>,
+    /// What a reader waits on and nobody fetches, since when a slow one of those peers saw it so.
+    unfetched: HashMap<ValidPieceIndex, Instant>,
     /// What the other peers bring.
     strangers: ChunkRate,
     writes: Writes,
@@ -728,6 +730,7 @@ impl PieceTracker {
             rewalk: HashSet::new(),
             hashing: HashSet::new(),
             whole: HashMap::new(),
+            unfetched: HashMap::new(),
             strangers: ChunkRate::new(),
             writes: Writes::default(),
         }
@@ -913,32 +916,6 @@ impl PieceTracker {
         }
     }
 
-    /// Nothing is left to reserve for `req.peer`, which sends whole pieces: it takes over the
-    /// piece that would take longest otherwise, unless most of it is here.
-    fn take_over_slowest<I, P, S>(&mut self, req: &AcquireRequest<I, P, S>) -> Option<AcquireResult>
-    where
-        I: Iterator<Item = ValidPieceIndex>,
-        P: Fn(ValidPieceIndex) -> bool,
-        S: Fn(ValidPieceIndex) -> bool,
-    {
-        let least = self.expected_in(None, req.peer)? * FASTER;
-        let (piece, from, _) = self
-            .inflight
-            .iter()
-            .filter(|(p, i)| i.peer != req.peer && (req.peer_has_piece)(**p))
-            .filter_map(|(p, i)| {
-                let n = self.chunks.get_lengths().chunks_per_piece(*p);
-                let left = match self.time_left(*p, i) {
-                    Some(left) if self.missing(*p, i) * 2 >= n => left,
-                    None if i.quiet() => Duration::MAX,
-                    _ => return None,
-                };
-                (left >= least).then_some((*p, i.peer, left))
-            })
-            .max_by_key(|(_, _, left)| *left)?;
-        (req.can_steal)(piece).then(|| self.take_over(piece, from, req.peer))
-    }
-
     /// `peer`, helping with `piece`, should put it before all else it was asked: it sends whole
     /// pieces, so one before it takes as long again, or such a peer owns it and lets it wait.
     pub fn comes_first(&self, piece: ValidPieceIndex, peer: PeerHandle) -> bool {
@@ -1045,7 +1022,7 @@ impl PieceTracker {
         }
 
         // A peer that sends whole pieces fetches all of a piece it takes over: only one a reader
-        // waits on that takes no helpers, or (step 3) when nothing is left to reserve.
+        // waits on that takes no helpers.
         let whole = self.whole.contains_key(&req.peer);
         if whole {
             if self.unfit(req.peer, !req.waited_pieces.is_empty()) {
@@ -1065,12 +1042,18 @@ impl PieceTracker {
             }
         }
         if self.stays_out(req.peer, !req.waited_pieces.is_empty()) {
-            // Unless nobody fetches what a reader waits on: it may be the only one to have it.
-            let mut waited = req.waited_pieces.iter().copied();
-            return match waited.find(|p| self.is_free(*p) && (req.peer_has_piece)(*p)) {
-                Some(piece) => self.reserve_piece(piece, req.peer),
-                None => AcquireResult::NoneAvailable,
-            };
+            // Unless nobody fetches what a reader waits on: it may be the only one to have it. Not
+            // at once: others that have it start on it as soon as they are free.
+            let mut free = req.waited_pieces.to_vec();
+            free.retain(|p| self.is_free(*p) && (req.peer_has_piece)(*p));
+            self.unfetched.retain(|p, _| free.contains(p));
+            for p in free {
+                let since = *self.unfetched.entry(p).or_insert_with(Instant::now);
+                if since.elapsed() > PACE_HORIZON {
+                    return self.reserve_piece(p, req.peer);
+                }
+            }
+            return AcquireResult::NoneAvailable;
         }
 
         // 1. Try steal with 10x threshold (very slow peer)
@@ -1101,9 +1084,7 @@ impl PieceTracker {
         }
 
         if whole {
-            return self
-                .take_over_slowest(&req)
-                .unwrap_or(AcquireResult::NoneAvailable);
+            return AcquireResult::NoneAvailable;
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)

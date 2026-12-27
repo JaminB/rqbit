@@ -104,6 +104,9 @@ fn pass(t: &mut PieceTracker, d: Duration) {
             *r -= d;
         }
     }
+    for since in t.unfetched.values_mut() {
+        *since -= d;
+    }
     for w in t.writes.0.lock().values_mut() {
         *w -= d;
     }
@@ -135,9 +138,9 @@ fn slow(t: &mut PieceTracker) {
 }
 
 /// A slow stranger owns piece 0 and brings 100 KiB/s; it is not waited on. The lender leaves it
-/// alone while there is anything to reserve, however slow the stranger is.
+/// alone, however slow the stranger is.
 #[test]
-fn a_lender_reserves_before_it_takes_over() {
+fn a_lender_takes_no_piece_from_a_slow_stranger() {
     let (mut t, fi) = tracker(4);
     fast(&mut t);
     assert!(
@@ -153,13 +156,9 @@ fn a_lender_reserves_before_it_takes_over() {
             "{r:?}"
         );
     }
-    // Nothing left: now it takes the piece over, and fetches all of it.
+    // Nothing left: the piece is the stranger's still.
     let r = acq(&mut t, &fi, LENDER, &[], Some(50 * MS));
-    assert!(
-        matches!(r, AcquireResult::Stolen { piece, from_peer } if piece.get() == 0 && from_peer == peer(1)),
-        "{r:?}"
-    );
-    assert_eq!(ask(&mut t, 0, LENDER), N as usize);
+    assert!(matches!(r, AcquireResult::NoneAvailable), "{r:?}");
 }
 
 /// The same stranger holds the piece the reader waits on, and plenty is left to reserve: the
@@ -208,23 +207,6 @@ fn a_waited_piece_nearly_here_is_left_alone() {
         matches!(r, AcquireResult::Reserved(x) if x.get() == 1),
         "{r:?}"
     );
-}
-
-/// Nothing left to reserve and nobody waits: a piece 90 % here stays with its stranger.
-#[test]
-fn a_piece_nearly_here_is_not_taken_over() {
-    let (mut t, fi) = tracker(1);
-    fast(&mut t);
-    acq(&mut t, &fi, peer(1), &[], None);
-    ask(&mut t, 0, peer(1));
-    pass(&mut t, 9_000 * MS);
-    bring(&mut t, 0, 0..58, peer(1));
-    let r = acq(&mut t, &fi, LENDER, &[], Some(50 * MS));
-    assert!(matches!(r, AcquireResult::NoneAvailable), "{r:?}");
-    // Its stranger stops: now it is.
-    pass(&mut t, 4_000 * MS);
-    let r = acq(&mut t, &fi, LENDER, &[], Some(50 * MS));
-    assert!(matches!(r, AcquireResult::Stolen { .. }), "{r:?}");
 }
 
 /// The lender is silent while it fetches. Strangers neither help with its waited piece nor take
@@ -454,11 +436,28 @@ fn a_slow_lender_comes_to_the_play_head_when_strangers_do_not_deliver() {
     assert_eq!(slow_takes(40, &[], 6_000), Some(2));
 }
 
-/// What a reader waits on and nobody fetches it takes, whatever the strangers bring: they may not
-/// have it.
+/// What a reader waits on it takes if nobody fetches it for a second, whatever the strangers bring:
+/// they may not have it.
 #[test]
 fn a_slow_lender_takes_a_waited_piece_nobody_fetches() {
-    assert_eq!(slow_takes(40, &[5], 0), Some(5));
+    let (mut t, fi) = tracker(64);
+    slow(&mut t);
+    strangers_bring(&mut t, &fi, 40);
+    let mut takes = |after: u32, waited: &[u32]| {
+        pass(&mut t, after * MS);
+        t.strangers.last = Some(Instant::now());
+        match acq(&mut t, &fi, LENDER, waited, None) {
+            AcquireResult::Reserved(x) => Some(x.get()),
+            AcquireResult::NoneAvailable => None,
+            r => panic!("{r:?}"),
+        }
+    };
+    assert_eq!(takes(0, &[5]), None);
+    assert_eq!(takes(900, &[5]), None);
+    // Another reader, another piece: a second of its own.
+    assert_eq!(takes(900, &[6]), None);
+    assert_eq!(takes(0, &[5, 6]), None);
+    assert_eq!(takes(1_100, &[5, 6]), Some(5));
 }
 
 /// Before anything is measured it leaves the next pieces to strangers that just started on one,
