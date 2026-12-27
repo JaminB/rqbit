@@ -98,8 +98,9 @@ of sixteen, and T18 more often by its limit of 1.5 s for any single play, which 
 peer broke too.
 
 Not shown yet: that this way of judging catches a local peer that clings to its pieces. One that only
-stopped sending was not caught by the waits of either row, because others bring what the reader waits on;
-T6 caught it by its share and its waste.
+stopped sending was run for 3 rounds of each row, with the engine as it is and with holds that never lapse.
+T6 missed by its share and its waste both times. Waits missed twice, by no more than chance makes: T6
+once (1.05 against 0.76 s, for a piece due before that peer stopped), T18 once (one play of 1.55 s, limit 1.5 s).
 
 A new stream, 60 starts each, before the fix: with 0, 20, 100 and 300 ordinary peers let go the local
 peer was lost in 0, 2, 35 and 50 starts, of the ordinary ones about 3 % in each row. The local peer is woken while
