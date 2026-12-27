@@ -1429,6 +1429,49 @@ async fn a_lender_goes_on_once_it_proved_itself() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The lender's share of what comes in each second, T1's peers and a film ten times as long.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn share_by_second() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(160 * KIB, 256).await?;
+    let mut addrs = vec![];
+    let strangers: Vec<_> = (0..8).map(|_| film.seed(is(KIB, 20))).collect();
+    for s in &strangers {
+        addrs.push(s.listen().await?);
+    }
+    let c = film
+        .client(film.torrent.clone(), addrs, Default::default())
+        .await?;
+    let start = Instant::now();
+    let seed = film.seed(lends(5 * KIB, 2));
+    c.t.set_local_peer(Some(lender(&seed)))?;
+    let look = async {
+        let (mut was, mut shares) = ((0, 0), vec![]);
+        while c.t.stats().progress_bytes < film.data.len() as u64 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = c.fetched()?;
+            let (l, all) = (now.0 - was.0, now.1 - was.1);
+            shares.push(format!("{:.2}", l as f64 / all.max(1) as f64));
+            was = now;
+        }
+        anyhow::Ok((was, shares))
+    };
+    let ((of_lender, all), shares) = tokio::select! {
+        r = look => r?,
+        r = read_all(&film, &c, start, 768) => { r?; anyhow::bail!("read before it was here") }
+    };
+    println!(
+        "SHARE {:.2} of {:.1} s, wasted {:.2} pieces; by second {}",
+        of_lender as f64 / all as f64,
+        start.elapsed().as_secs_f64(),
+        all.saturating_sub(film.data.len() as u64) as f64 / film.piece as f64,
+        shares.join(" ")
+    );
+    c.session.stop().await;
+    Ok(())
+}
+
 /// Its pipe closes in the middle of a piece: the pieces are free at once, and it is back when it
 /// is set again. A pause keeps it.
 #[tokio::test(flavor = "multi_thread")]
