@@ -1140,6 +1140,34 @@ async fn a_waited_piece_does_not_queue_behind_cancelled_ones() -> anyhow::Result
     Ok(())
 }
 
+/// Several strangers on the piece the reader waits for: where their walks meet, a chunk comes
+/// twice. It counts as fetched twice and as used once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_that_comes_twice_is_used_once() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(2 * KIB, KIB).await?;
+    let strangers: Vec<_> = (0..4).map(|_| film.seed(is(128, 20))).collect();
+    let mut addrs = vec![];
+    for s in &strangers {
+        addrs.push(s.listen().await?);
+    }
+    let c = film
+        .client(film.torrent.clone(), addrs, Default::default())
+        .await?;
+    let mut stream = c.t.clone().stream(0).await?;
+    let mut read = vec![];
+    timeout(Duration::from_secs(60), stream.read_to_end(&mut read)).await??;
+    ensure!(read == *film.data, "the reader got something else");
+    c.completed(60).await?;
+    let len = film.data.len() as u64;
+    let (fetched, used) = (c.fetched()?.1, c.bytes(|c| c.accepted_bytes)?.1);
+    ensure!(fetched > len, "no chunk came twice: the test shows nothing");
+    ensure!(used == len, "used {used} of {len}, fetched {fetched}");
+    let live = c.t.live().context("not live")?;
+    ensure!(live.stats_snapshot().accepted_bytes == len);
+    Ok(())
+}
+
 /// Strangers that carry the film stop in the middle (still connected): the slow lender, out of
 /// their way till then, comes to the play head.
 #[tokio::test(flavor = "multi_thread")]
