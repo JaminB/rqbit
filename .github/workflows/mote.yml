@@ -52,10 +52,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # macOS 15 lets a program send to a group only with the "local network" permission, which nobody can give it
+      # on a runner: "no route to host". So three tests of the socket crate cannot pass there.
       - if: matrix.build == 'defaults'
         run: |
-          [ "$RUNNER_OS" != macOS ] || ulimit -n 65536
-          cargo test --locked $CRATES
+          skip=
+          if [ "$RUNNER_OS" = macOS ]; then
+            ulimit -n 65536
+            skip="--skip multicast::tests::test_v4_received --skip multicast::tests::test_v6_received"
+            skip="$skip --skip multicast::tests::bind_multiple_same_port"
+          fi
+          cargo test --locked $CRATES -- $skip
       - if: matrix.build == 'bridge'
         run: |
           [ "$RUNNER_OS" != macOS ] || ulimit -n 65536
