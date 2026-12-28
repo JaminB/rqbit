@@ -17,11 +17,13 @@ default = [
     "http-api-client",
     "file-regex",
     "utp",
+    "upnp",
 ]
 
 # Added by JaminB, 2026. An option whose feature is off is refused with an error, never passed over.
 file-regex = ["dep:regex"]
 utp = ["dep:librqbit-utp"]
+upnp = ["dep:librqbit-upnp"]
 
 tokio-console = ["console-subscriber", "tokio/tracing"]
 http-api = ["dep:regex", "axum", "tower-http"]
@@ -63,7 +65,7 @@ clone_to_owned.workspace = true
 peer_binary_protocol.workspace = true
 sha1w.workspace = true
 dht.workspace = true
-librqbit-upnp.workspace = true
+librqbit-upnp = { workspace = true, optional = true }
 upnp-serve = { workspace = true, optional = true }
 
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs", "io-util"] }

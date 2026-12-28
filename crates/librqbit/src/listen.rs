@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: uTP as a feature.
+// Modified by JaminB, 2026: uTP and UPnP as features.
 
 use std::{
     net::{Ipv6Addr, SocketAddr},
@@ -20,6 +20,7 @@ use crate::{
 pub(crate) struct ListenResult {
     pub tcp_socket: Option<TcpListener>,
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
+    #[cfg_attr(not(feature = "upnp"), allow(dead_code))]
     pub enable_upnp_port_forwarding: bool,
     pub addr: SocketAddr,
     pub announce_port: Option<u16>,

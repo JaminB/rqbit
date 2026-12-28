@@ -197,12 +197,20 @@ fn not_built<T>(option: &str, feature: &str) -> anyhow::Result<T> {
 /// Before anything of the session starts. (`only_files_regex` comes with a torrent.)
 fn refuse_what_is_not_built(opts: &SessionOptions) -> anyhow::Result<()> {
     let listen = opts.listen.as_ref();
-    let asked = [(
-        listen.is_some_and(|l| l.mode.utp_enabled()),
-        cfg!(feature = "utp"),
-        "a listener mode with uTP",
-        "utp",
-    )];
+    let asked = [
+        (
+            listen.is_some_and(|l| l.mode.utp_enabled()),
+            cfg!(feature = "utp"),
+            "a listener mode with uTP",
+            "utp",
+        ),
+        (
+            listen.is_some_and(|l| l.enable_upnp_port_forwarding),
+            cfg!(feature = "upnp"),
+            "enable_upnp_port_forwarding",
+            "upnp",
+        ),
+    ];
     match asked.iter().find(|(asked, built, ..)| *asked && !built) {
         Some((_, _, option, feature)) => not_built(option, feature),
         None => Ok(()),
@@ -894,6 +902,7 @@ impl Session {
                         },
                     );
                 }
+                #[cfg(feature = "upnp")]
                 if listen.enable_upnp_port_forwarding
                     && let Some(announce_port) = listen.announce_port
                 {
@@ -1062,6 +1071,7 @@ impl Session {
         }
     }
 
+    #[cfg(feature = "upnp")]
     async fn task_upnp_port_forwarder(
         port: u16,
         bind_device: Option<BindDevice>,
