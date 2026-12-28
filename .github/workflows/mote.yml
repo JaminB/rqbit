@@ -1,0 +1,59 @@
+# Added by JaminB, 2026: the tests of this branch. Upstream's test.yml runs for `main` only.
+name: mote
+
+on:
+  push:
+    branches: [mote-helpers]
+  pull_request:
+    branches: [mote-helpers]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mote-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Without the desktop app and the command line program, whose web page needs npm.
+  CRATES: --workspace --exclude rqbit --exclude rqbit-desktop
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked $CRATES --all-targets -- -D warnings
+      - run: cargo clippy --locked -p librqbit --no-default-features --features rust-tls --all-targets -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        # "bridge" is librqbit as the Mote bridge builds it: the four optional parts are off.
+        build: [defaults, bridge]
+    name: ${{ matrix.build }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: matrix.build == 'defaults'
+        run: |
+          [ "$RUNNER_OS" != macOS ] || ulimit -n 65536
+          cargo test --locked $CRATES
+      - if: matrix.build == 'bridge'
+        run: |
+          [ "$RUNNER_OS" != macOS ] || ulimit -n 65536
+          cargo test --locked -p librqbit --no-default-features --features rust-tls
