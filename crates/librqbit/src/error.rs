@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: uTP as a feature.
+
 use governor::InsufficientCapacity;
 use peer_binary_protocol::MessageDeserializeError;
 use tokio::sync::AcquireError;
@@ -13,13 +15,13 @@ pub enum Error {
     #[error("error connecting over TCP: {0:#}")]
     TcpConnect(#[source] librqbit_dualstack_sockets::Error),
     #[error("error connecting over uTP: {0:#}")]
-    UtpConnect(#[source] librqbit_utp::Error),
+    UtpConnect(#[source] crate::utp::Error),
     #[error("can't connect, all connection methods disabled")]
     ConnectDisabled,
     #[error("error connecting: TCP={tcp:#} uTP={utp:#}")]
     Connect {
         tcp: librqbit_dualstack_sockets::Error,
-        utp: librqbit_utp::Error,
+        utp: crate::utp::Error,
     },
     #[error("uTP disabled")]
     UtpDisabled,

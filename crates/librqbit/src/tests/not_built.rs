@@ -1,5 +1,37 @@
 // Added by JaminB, 2026: an option whose feature is not in the build is refused, never passed over.
 
+#[cfg(not(feature = "utp"))]
+async fn refused(o: crate::SessionOptions, option: &str, feature: &str) {
+    let dir = tempfile::TempDir::with_prefix("not_built").unwrap();
+    let o = crate::SessionOptions {
+        dht: None,
+        disable_local_service_discovery: true,
+        ..o
+    };
+    let r = crate::Session::new_with_opts(dir.path().into(), o).await;
+    let e = format!("{:#}", r.err().expect("refused"));
+    assert!(
+        e.contains(option) && e.contains(&format!("`{feature}`")),
+        "{e}"
+    );
+}
+
+#[cfg(not(feature = "utp"))]
+#[tokio::test]
+async fn utp_is_refused() {
+    for mode in [crate::ListenerMode::UtpOnly, crate::ListenerMode::TcpAndUtp] {
+        let listen = Some(crate::ListenerOptions {
+            mode,
+            ..Default::default()
+        });
+        let o = crate::SessionOptions {
+            listen,
+            ..Default::default()
+        };
+        refused(o, "uTP", "utp").await;
+    }
+}
+
 #[cfg(not(feature = "file-regex"))]
 #[tokio::test]
 async fn a_file_regex_is_refused() -> anyhow::Result<()> {

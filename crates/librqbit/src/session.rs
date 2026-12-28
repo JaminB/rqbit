@@ -64,8 +64,8 @@ use librqbit_core::{
     spawn_utils::spawn_with_cancel,
     torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info},
 };
+use librqbit_dualstack_sockets::BindDevice;
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
-use librqbit_utp::BindDevice;
 use parking_lot::RwLock;
 use peer_binary_protocol::Handshake;
 use serde::{Deserialize, Serialize};
@@ -190,9 +190,23 @@ fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
 }
 
 /// An option asks for what is not in this build: refused, never passed over.
-#[cfg(not(feature = "file-regex"))]
 fn not_built<T>(option: &str, feature: &str) -> anyhow::Result<T> {
     bail!("{option} is set, but librqbit was built without its feature `{feature}`")
+}
+
+/// Before anything of the session starts. (`only_files_regex` comes with a torrent.)
+fn refuse_what_is_not_built(opts: &SessionOptions) -> anyhow::Result<()> {
+    let listen = opts.listen.as_ref();
+    let asked = [(
+        listen.is_some_and(|l| l.mode.utp_enabled()),
+        cfg!(feature = "utp"),
+        "a listener mode with uTP",
+        "utp",
+    )];
+    match asked.iter().find(|(asked, built, ..)| *asked && !built) {
+        Some((_, _, option, feature)) => not_built(option, feature),
+        None => Ok(()),
+    }
 }
 
 #[cfg(feature = "file-regex")]
@@ -594,6 +608,7 @@ impl Session {
         mut opts: SessionOptions,
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         async move {
+            refuse_what_is_not_built(&opts)?;
             let peer_id = opts
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
@@ -863,6 +878,7 @@ impl Session {
                         },
                     );
                 }
+                #[cfg(feature = "utp")]
                 if let Some(utp) = listen.utp_socket.take() {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;

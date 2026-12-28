@@ -1,16 +1,16 @@
-// Modified by JaminB, 2026: the local peer.
+// Modified by JaminB, 2026: the local peer, and uTP as a feature.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
-use librqbit_dualstack_sockets::ConnectOpts;
-use librqbit_utp::{BindDevice, UtpSocketUdp};
+use librqbit_dualstack_sockets::{BindDevice, ConnectOpts};
 use serde::Serialize;
 use tracing::debug;
 
 use crate::{
     Error, PeerConnectionOptions, Result,
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite},
+    utp::UtpSocketUdp,
     vectored_traits::AsyncReadVectoredIntoCompat,
 };
 
@@ -138,7 +138,7 @@ pub(crate) struct StreamConnector {
     proxy_config: Option<SocksProxyConfig>,
     enable_tcp: bool,
     bind_device: Option<BindDevice>,
-    utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
+    utp_socket: Option<Arc<UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
 }
@@ -274,6 +274,7 @@ impl StreamConnector {
                 }
             }
 
+            #[cfg_attr(not(feature = "utp"), allow(unused_variables))]
             let conn = self
                 .with_stat(ConnectionKind::Utp, addr.is_ipv6(), sock.connect(addr))
                 .await?;
@@ -286,7 +287,7 @@ impl StreamConnector {
         tokio::pin!(utp_connect);
 
         let mut tcp_err: Option<Option<librqbit_dualstack_sockets::Error>> = None;
-        let mut utp_err: Option<Option<librqbit_utp::Error>> = None;
+        let mut utp_err: Option<Option<crate::utp::Error>> = None;
 
         // wait until all fail, or one succeeds.
         loop {

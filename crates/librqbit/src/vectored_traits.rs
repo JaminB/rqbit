@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: uTP as a feature.
+
 use std::{future::poll_fn, io::IoSliceMut, pin::Pin, task::Poll};
 
 use tokio::io::AsyncRead;
@@ -59,6 +61,7 @@ impl AsyncReadVectored for tokio::net::tcp::OwnedReadHalf {
     }
 }
 
+#[cfg(feature = "utp")]
 impl AsyncReadVectored for librqbit_utp::UtpStreamReadHalf {
     fn poll_read_vectored(
         self: Pin<&mut Self>,

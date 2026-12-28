@@ -27,6 +27,7 @@ async fn test_e2e_download_tcp() {
     _test_e2e_download_timeout_and_cleanups(ListenerMode::TcpOnly).await
 }
 
+#[cfg(feature = "utp")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_download_utp() {
     _test_e2e_download_timeout_and_cleanups(ListenerMode::UtpOnly).await

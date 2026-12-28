@@ -16,10 +16,12 @@ default = [
     "default-tls",
     "http-api-client",
     "file-regex",
+    "utp",
 ]
 
 # Added by JaminB, 2026. An option whose feature is off is refused with an error, never passed over.
 file-regex = ["dep:regex"]
+utp = ["dep:librqbit-utp"]
 
 tokio-console = ["console-subscriber", "tokio/tracing"]
 http-api = ["dep:regex", "axum", "tower-http"]
@@ -111,7 +113,7 @@ walkdir.workspace = true
 arc-swap.workspace = true
 intervaltree.workspace = true
 async-compression = { workspace = true, features = ["tokio", "gzip"] }
-librqbit-utp = { workspace = true, features = ["export-metrics"] }
+librqbit-utp = { workspace = true, features = ["export-metrics"], optional = true }
 axum-extra = { workspace = true, features = ["query"] }
 librqbit-dualstack-sockets = { workspace = true, features = ["axum"] }
 socket2.workspace = true
@@ -139,4 +141,4 @@ webpki-roots.workspace = true
 
 [[example]]
 name = "simulate_traffic"
-required-features = ["http-api", "webui", "tracing-subscriber-utils", "prometheus"]
+required-features = ["http-api", "webui", "tracing-subscriber-utils", "prometheus", "utp"]

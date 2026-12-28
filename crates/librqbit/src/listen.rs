@@ -1,16 +1,21 @@
+// Modified by JaminB, 2026: uTP as a feature.
+
 use std::{
     net::{Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
 use anyhow::Context;
-use librqbit_dualstack_sockets::{BindOpts, TcpListener};
-use librqbit_utp::{BindDevice, UtpSocketUdp, UtpSocketUdpOpts};
+use librqbit_dualstack_sockets::{BindDevice, BindOpts, TcpListener};
+#[cfg(feature = "utp")]
+use librqbit_utp::UtpSocketUdpOpts;
 use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::{stream_connect::ConnectionKind, vectored_traits::AsyncReadVectored};
+use crate::{
+    stream_connect::ConnectionKind, utp::UtpSocketUdp, vectored_traits::AsyncReadVectored,
+};
 
 pub(crate) struct ListenResult {
     pub tcp_socket: Option<TcpListener>,
@@ -53,7 +58,8 @@ pub struct ListenerOptions {
     pub mode: ListenerMode,
     pub listen_addr: SocketAddr,
     pub enable_upnp_port_forwarding: bool,
-    pub utp_opts: Option<librqbit_utp::SocketOpts>,
+    /// Without the feature `utp` there is no such options value.
+    pub utp_opts: Option<crate::utp::SocketOpts>,
     pub announce_port: Option<u16>,
     pub ipv4_only: bool,
     pub max_pending_incoming_handshake_checks: usize,
@@ -76,15 +82,21 @@ impl Default for ListenerOptions {
 
 impl ListenerOptions {
     pub(crate) async fn start(
-        mut self,
+        self,
         parent_span: Option<tracing::Id>,
         cancellation_token: CancellationToken,
         bind_device: Option<&BindDevice>,
     ) -> anyhow::Result<ListenResult> {
-        let mut utp_opts = self.utp_opts.take().unwrap_or_default();
-        utp_opts.cancellation_token = cancellation_token.clone();
-        utp_opts.parent_span = parent_span;
-        utp_opts.dont_wait_for_lastack = true;
+        #[cfg(feature = "utp")]
+        let utp_opts = {
+            let mut o = self.utp_opts.unwrap_or_default();
+            o.cancellation_token = cancellation_token.clone();
+            o.parent_span = parent_span;
+            o.dont_wait_for_lastack = true;
+            o
+        };
+        #[cfg(not(feature = "utp"))]
+        let _ = (parent_span, cancellation_token);
 
         let mut listen_addr = if self.ipv4_only {
             if self.listen_addr.is_ipv6() && self.listen_addr.ip().is_unspecified() {
@@ -117,6 +129,9 @@ impl ListenerOptions {
             None
         };
 
+        #[cfg(not(feature = "utp"))]
+        let utp_socket = None;
+        #[cfg(feature = "utp")]
         let utp_socket = if self.mode.utp_enabled() {
             let bind_result = UtpSocketUdp::new_udp_with_opts(
                 listen_addr,
@@ -195,6 +210,7 @@ impl Accept for TcpListener {
     }
 }
 
+#[cfg(feature = "utp")]
 impl Accept for Arc<UtpSocketUdp> {
     const KIND: ConnectionKind = ConnectionKind::Utp;
     async fn accept(
