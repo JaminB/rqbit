@@ -77,8 +77,8 @@ the default features has what it had.
   these options does not start. In this repository that is `crates/rqbit` and `desktop/src-tauri`, through
   the workspace: both name all four, so they have what they had.
 - `only_files_regex` is refused as the torrent is added, before a magnet is resolved.
-- There is no CI job for the features in this fork. The Mote bridge's CI builds librqbit with all four off;
-  each one off alone was checked by hand.
+- `.github/workflows/mote.yml` tests this branch on Windows, macOS and Linux, with the default features and with
+  all four off, as the Mote bridge builds it. Each one off alone was checked by hand.
 - TCP, DHT, trackers, the SOCKS proxy and the local peer do not depend on any of the four.
 
 New files: `utp.rs`, `ip_ranges_off.rs`, `tests/not_built.rs`. Changed for this: `Cargo.toml` (also of
