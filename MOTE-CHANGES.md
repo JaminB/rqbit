@@ -2,7 +2,7 @@
 
 This branch (`mote-helpers`) is rqbit at upstream commit
 4309d38769ef93f6ee4f01a1ab147009a197fa8f (the commit librqbit 9.1.0 was published from)
-with changes to `crates/librqbit`, two dependencies in `Cargo.toml` and `Cargo.lock`, four feature names in
+with changes to `crates/librqbit`, `crates/dht`, `crates/tracker_comms` and `crates/librqbit_lsd`, two dependencies in `Cargo.toml` and `Cargo.lock`, four feature names in
 `crates/rqbit/Cargo.toml` and `desktop/src-tauri/Cargo.toml`, and one crate taken in, `crates/dualstack_sockets`. It is built by the Mote bridge
 (https://github.com/JaminB/mote), which pins it by commit.
 
@@ -19,7 +19,7 @@ Files under `crates/librqbit/src` were modified by JaminB (2026-12):
 - tests: `piece_tracker_review_tests.rs`, `piece_tracker_review2_tests.rs`,
   `piece_tracker_review3_tests.rs`, `piece_tracker_review4_tests.rs`,
   `piece_tracker_whole_tests.rs`, `tests/e2e_helpers.rs`, `tests/e2e_local_peer.rs`, `tests/e2e.rs`,
-  `tests/mod.rs`, `tests/test_util.rs`, `tests/not_built.rs`, `tests/certs/`
+  `tests/mod.rs`, `tests/test_util.rs`, `tests/not_built.rs`, `tests/way_out.rs`, `tests/certs/`
 
 In short:
 
@@ -61,11 +61,34 @@ With no stream waiting and no local peer, downloads behave as upstream.
 `crates/dualstack_sockets` is `librqbit-dualstack-sockets` 0.7.0 by Igor Katson, as published on crates.io
 (Apache-2.0, https://github.com/ikatson/librqbit-dualstack-sockets, commit
 e2f221ca745c25c7790abb593ed260ce5a499fa1): `src`, `LICENSE`, `README.md`, and its `Cargo.toml` as the author wrote it.
-Its own lock file, workflow and `.gitignore` are left out. No line of it is changed.
+Its own lock file, workflow and `.gitignore` are left out. It came in unchanged; what was changed since says so in its first
+line: `bind_device.rs`, `connect.rs`, `error.rs`, `lib.rs`, `multicast.rs`, `socket.rs`, `traits.rs` and `Cargo.toml`, and
+`way_out.rs` is new.
 
 `librqbit-utp` asks crates.io for the same crate, so the workspace also names it under `[patch.crates-io]`. That does
 not reach a program that takes librqbit from here: it has to patch the crate itself, from the same commit, or its lock
 file shows two copies.
+
+## A way out that can be shut
+
+`SessionOptions::way_out` takes a `WayOut`, which its holder shuts and opens. A session made while it is shut comes up as
+always, with its sockets bound, and sends nothing until it is opened: no peer is dialled, directly or through the
+proxy, no tracker, DHT node or local group is asked, and no name is looked up.
+
+- Shut is a wait, not a failure: no back-off grows, no DHT node counts as bad, nothing is a warning. At each opening
+  the bootstrap, the announces and the peers begin anew.
+- What is under way when it is shut is dropped: a dial, a tracker's answer, a DHT query.
+- The way out also has a tie, `Tie`: any adapter, a certain one, or one not known yet. Each socket remembers the tie it was
+  made with and sends nothing while the way out has another one. Held to a certain adapter are so far only what
+  upstream's `bind_device_name` could hold: nothing on Windows, where such a socket stays mute. Trackers over HTTP and the
+  proxy are not asked under such a tie.
+- A torrent from a web address is refused while it is shut, and so is a session with a blocklist or an allowlist from one.
+- `bind_device_name` works as before, and not together with `way_out`.
+- Not covered yet: connections that stand when it is shut, and callers of the listener.
+
+Without `way_out` nothing is asked or waited for. Changed for this: `crates/dht`, `crates/tracker_comms`,
+`crates/librqbit_lsd`, the session, the connector and the peer connection of `crates/librqbit`, and one field in
+`crates/rqbit/src/main.rs`.
 
 ## Features that can be left out
 

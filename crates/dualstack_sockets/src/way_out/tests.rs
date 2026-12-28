@@ -46,6 +46,12 @@ fn assert_shut<T: std::fmt::Debug>(r: std::io::Result<T>) {
     assert!(matches!(e, Some(Error::Shut)), "{e:?}");
 }
 
+fn assert_all_shut(sent: [std::io::Result<usize>; 3]) {
+    for r in sent {
+        assert_shut(r);
+    }
+}
+
 /// By each way a datagram can go.
 async fn every_send(sock: &UdpSocket, to: SocketAddr) -> [std::io::Result<usize>; 3] {
     let bufs = [IoSlice::new(b"a"), IoSlice::new(b"b")];
@@ -72,17 +78,17 @@ async fn a_shut_socket_is_bound_and_sends_nothing() {
     let (sock, at) = (socket(&way), listener());
     let to = at.local_addr().unwrap();
     assert_ne!(sock.bind_addr().port(), 0);
-    every_send(&sock, to).await.map(assert_shut);
+    assert_all_shut(every_send(&sock, to).await);
     assert_silent(&at).await;
 
     way.set_open(Tie::None);
-    every_send(&sock, to)
-        .await
-        .map(|r| assert_eq!(r.unwrap(), 2));
+    for sent in every_send(&sock, to).await {
+        assert_eq!(sent.unwrap(), 2);
+    }
     assert_hears(&at, 3).await;
 
     way.set_shut();
-    every_send(&sock, to).await.map(assert_shut);
+    assert_all_shut(every_send(&sock, to).await);
     assert_silent(&at).await;
 }
 
@@ -93,9 +99,7 @@ async fn a_socket_made_under_another_tie_never_sends() {
         let (sock, at) = (socket(&way), listener());
         way.set_open(device(2));
         assert!(way.is_open());
-        every_send(&sock, at.local_addr().unwrap())
-            .await
-            .map(assert_shut);
+        assert_all_shut(every_send(&sock, at.local_addr().unwrap()).await);
         assert!(timeout(SILENT, sock.tied().ready()).await.is_err());
         assert_silent(&at).await;
     }
@@ -107,9 +111,7 @@ async fn pending_never_sends_even_open() {
     let (sock, at) = (socket(&way), listener());
     assert!(!way.is_open());
     assert!(timeout(SILENT, way.opened()).await.is_err());
-    every_send(&sock, at.local_addr().unwrap())
-        .await
-        .map(assert_shut);
+    assert_all_shut(every_send(&sock, at.local_addr().unwrap()).await);
     assert_silent(&at).await;
 }
 
@@ -118,9 +120,7 @@ async fn pending_never_sends_even_open() {
 async fn a_socket_that_could_not_be_tied_is_mute() {
     let way = WayOut::open(device(1));
     let (sock, at) = (socket(&way), listener());
-    every_send(&sock, at.local_addr().unwrap())
-        .await
-        .map(assert_shut);
+    assert_all_shut(every_send(&sock, at.local_addr().unwrap()).await);
     assert_silent(&at).await;
 
     let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
