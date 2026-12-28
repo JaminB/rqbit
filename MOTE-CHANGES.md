@@ -2,8 +2,8 @@
 
 This branch (`mote-helpers`) is rqbit at upstream commit
 4309d38769ef93f6ee4f01a1ab147009a197fa8f (the commit librqbit 9.1.0 was published from)
-with changes to `crates/librqbit`, two dependencies in `Cargo.toml` and `Cargo.lock`, and four feature names in
-`crates/rqbit/Cargo.toml` and `desktop/src-tauri/Cargo.toml`. It is built by the Mote bridge
+with changes to `crates/librqbit`, two dependencies in `Cargo.toml` and `Cargo.lock`, four feature names in
+`crates/rqbit/Cargo.toml` and `desktop/src-tauri/Cargo.toml`, and one crate taken in, `crates/dualstack_sockets`. It is built by the Mote bridge
 (https://github.com/JaminB/mote), which pins it by commit.
 
 ## What changed
@@ -55,6 +55,17 @@ In short:
   device is not seen. Other platforms build the same client as before.
 
 With no stream waiting and no local peer, downloads behave as upstream.
+
+## The socket crate
+
+`crates/dualstack_sockets` is `librqbit-dualstack-sockets` 0.7.0 by Igor Katson, as published on crates.io
+(Apache-2.0, https://github.com/ikatson/librqbit-dualstack-sockets, commit
+e2f221ca745c25c7790abb593ed260ce5a499fa1): `src`, `LICENSE`, `README.md`, and its `Cargo.toml` as the author wrote it.
+Its own lock file, workflow and `.gitignore` are left out. No line of it is changed.
+
+`librqbit-utp` asks crates.io for the same crate, so the workspace also names it under `[patch.crates-io]`. That does
+not reach a program that takes librqbit from here: it has to patch the crate itself, from the same commit, or its lock
+file shows two copies.
 
 ## Features that can be left out
 

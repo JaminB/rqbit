@@ -9,6 +9,7 @@ members = [
     "crates/sha1w",
     "crates/librqbit_core",
     "crates/librqbit_lsd",
+    "crates/dualstack_sockets",
     "crates/peer_binary_protocol",
     "crates/dht",
     "crates/upnp",
@@ -58,6 +59,7 @@ librqbit = { path = "crates/librqbit", version = "9.1.0", default-features = fal
 bencode = { path = "crates/bencode", package = "librqbit-bencode", version = "9.1.0", default-features = false }
 buffers = { path = "crates/buffers", package = "librqbit-buffers", version = "9.1.0" }
 clone_to_owned = { path = "crates/clone_to_owned", package = "librqbit-clone-to-owned", version = "9.1.0" }
+librqbit-dualstack-sockets = { path = "crates/dualstack_sockets", version = "0.7.0" }
 librqbit-core = { path = "crates/librqbit_core", version = "9.1.0", default-features = false }
 dht = { path = "crates/dht", package = "librqbit-dht", version = "9.1.0", default-features = false }
 librqbit-lsd = { path = "crates/librqbit_lsd", version = "9.1.0", default-features = false }
@@ -109,7 +111,6 @@ intervaltree = "0.2"
 itertools = "0.15"
 leaky-bucket = "1.1"
 libc = "0.2"
-librqbit-dualstack-sockets = "0.7"
 librqbit-utp = "0.7"
 lru = "0.18"
 mdns-sd = "0.21"
@@ -158,3 +159,7 @@ uuid = "1"
 walkdir = "2"
 webpki-roots = "1.0.12"
 windows = "0.62"
+
+# librqbit-utp asks crates.io for it: one copy for both.
+[patch.crates-io]
+librqbit-dualstack-sockets = { path = "crates/dualstack_sockets" }
