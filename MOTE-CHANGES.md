@@ -2,7 +2,7 @@
 
 This branch (`mote-helpers`) is rqbit at upstream commit
 4309d38769ef93f6ee4f01a1ab147009a197fa8f (the commit librqbit 9.1.0 was published from)
-with changes to `crates/librqbit` only. It is built by the Mote bridge
+with changes to `crates/librqbit` only, and two dependencies in `Cargo.toml` and `Cargo.lock`. It is built by the Mote bridge
 (https://github.com/JaminB/mote), which pins it by commit.
 
 ## What changed
@@ -13,11 +13,12 @@ Files under `crates/librqbit/src` were modified by JaminB (2026-12):
   `stream_connect.rs`, `torrent_state/live/mod.rs`, `torrent_state/live/peer/mod.rs`,
   `torrent_state/live/peers/mod.rs`, `torrent_state/streaming.rs`, `torrent_state/mod.rs`, and the
   `stats` beside them
-- new: `local_peer.rs`
+- new: `local_peer.rs`, `mozilla_roots.rs` (and the two dependencies it needs, `rustls` and
+  `webpki-roots`, in `Cargo.toml`)
 - tests: `piece_tracker_review_tests.rs`, `piece_tracker_review2_tests.rs`,
   `piece_tracker_review3_tests.rs`, `piece_tracker_review4_tests.rs`,
   `piece_tracker_whole_tests.rs`, `tests/e2e_helpers.rs`, `tests/e2e_local_peer.rs`, `tests/e2e.rs`,
-  `tests/mod.rs`, `tests/test_util.rs`
+  `tests/mod.rs`, `tests/test_util.rs`, `tests/certs/`
 
 In short:
 
@@ -45,6 +46,12 @@ In short:
   upload off and nothing selected missing, a peer could be let go again in between, and a read waited
   for what only that peer has until another stream opened.
 - `accepted_bytes`, for a torrent and for each peer: the bytes used, without those that came twice.
+
+- On Android only, the session's HTTP client checks certificates against Mozilla's roots
+  (`webpki-roots` 1.0.12) instead of asking Android through Java, which panics where Java is not set
+  up: in Termux, at any https tracker and at an http tracker that redirects to an https address.
+  Certificates are checked in full. The roots are as new as the build: one added or withdrawn on the
+  device is not seen. Other platforms build the same client as before.
 
 With no stream waiting and no local peer, downloads behave as upstream.
 

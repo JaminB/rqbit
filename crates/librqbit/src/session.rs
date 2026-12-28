@@ -727,6 +727,15 @@ impl Session {
                     b
                 };
 
+                // On both paths above: with a proxy the certificate is checked here too.
+                #[cfg(all(
+                    target_os = "android",
+                    any(feature = "rust-tls", feature = "default-tls")
+                ))]
+                let builder = builder.tls_backend_preconfigured(
+                    crate::mozilla_roots::client_config().context("error configuring TLS")?,
+                );
+
                 builder
                     .user_agent(&client_name_and_version)
                     .build()

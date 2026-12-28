@@ -111,6 +111,11 @@ socket2.workspace = true
 nix = { workspace = true, features = ["uio"] }
 thiserror.workspace = true
 
+# Only for `mozilla_roots.rs`; everywhere else reqwest asks the operating system.
+[target.'cfg(target_os = "android")'.dependencies]
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32", "Win32_System", "Win32_System_IO", "Win32_System_Ioctl"] }
 
@@ -122,6 +127,8 @@ tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 tokio-test.workspace = true
 tempfile.workspace = true
 pollster.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots.workspace = true
 
 [[example]]
 name = "simulate_traffic"

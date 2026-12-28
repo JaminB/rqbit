@@ -64,6 +64,11 @@ pub mod limits;
 mod listen;
 mod local_peer;
 mod merge_streams;
+#[cfg(all(
+    any(target_os = "android", test),
+    any(feature = "rust-tls", feature = "default-tls")
+))]
+mod mozilla_roots;
 mod peer_connection;
 mod peer_info_reader;
 mod piece_tracker;
