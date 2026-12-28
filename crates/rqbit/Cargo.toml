@@ -34,6 +34,11 @@ librqbit = { workspace = true, features = [
     "tracing-subscriber-utils",
     "upnp-serve-adapter",
     "watch",
+    # What librqbit has by default, and a build without its defaults has to name.
+    "file-regex",
+    "utp",
+    "upnp",
+    "blocklist",
 ] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 console-subscriber = { workspace = true, optional = true }

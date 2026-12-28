@@ -194,7 +194,8 @@ fn not_built<T>(option: &str, feature: &str) -> anyhow::Result<T> {
     bail!("{option} is set, but librqbit was built without its feature `{feature}`")
 }
 
-/// Before anything of the session starts. (`only_files_regex` comes with a torrent.)
+/// Before anything of the session starts. (`only_files_regex` comes with a torrent: refused as it
+/// is added.)
 fn refuse_what_is_not_built(opts: &SessionOptions) -> anyhow::Result<()> {
     let listen = opts.listen.as_ref();
     let asked = [
@@ -1166,6 +1167,10 @@ impl Session {
     ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
         async move {
             let mut opts = opts.unwrap_or_default();
+            // Not only once a magnet is resolved.
+            if opts.only_files_regex.is_some() && !cfg!(feature = "file-regex") {
+                return not_built("only_files_regex", "file-regex");
+            }
             let add_res = match add {
                 AddTorrent::Url(magnet)
                     if magnet.starts_with("magnet:") || is_bare_info_hash(&magnet) =>

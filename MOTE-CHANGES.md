@@ -2,7 +2,8 @@
 
 This branch (`mote-helpers`) is rqbit at upstream commit
 4309d38769ef93f6ee4f01a1ab147009a197fa8f (the commit librqbit 9.1.0 was published from)
-with changes to `crates/librqbit` only, and two dependencies in `Cargo.toml` and `Cargo.lock`. It is built by the Mote bridge
+with changes to `crates/librqbit`, two dependencies in `Cargo.toml` and `Cargo.lock`, and four feature names in
+`crates/rqbit/Cargo.toml` and `desktop/src-tauri/Cargo.toml`. It is built by the Mote bridge
 (https://github.com/JaminB/mote), which pins it by commit.
 
 ## What changed
@@ -72,12 +73,16 @@ the default features has what it had.
 - Without `utp` its types cannot be made, so `utp_opts` can only be `None`. No public field is gone.
 - `http-api` brings the crate `regex` in by itself, for `CORS_ALLOW_REGEXP`.
 - The example `simulate_traffic` needs `utp`.
-- Who builds with `default-features = false` has to name the features they use. In this repository that
-  is `crates/rqbit` and `desktop/src-tauri`, through the workspace. They are not changed here, so until
-  they name them they refuse these options.
+- Who builds with `default-features = false` has to name the features they use, or a program that sets one of
+  these options does not start. In this repository that is `crates/rqbit` and `desktop/src-tauri`, through
+  the workspace: both name all four, so they have what they had.
+- `only_files_regex` is refused as the torrent is added, before a magnet is resolved.
+- There is no CI job for the features in this fork. The Mote bridge's CI builds librqbit with all four off;
+  each one off alone was checked by hand.
 - TCP, DHT, trackers, the SOCKS proxy and the local peer do not depend on any of the four.
 
-New files: `utp.rs`, `ip_ranges_off.rs`, `tests/not_built.rs`. Changed for this: `Cargo.toml`,
+New files: `utp.rs`, `ip_ranges_off.rs`, `tests/not_built.rs`. Changed for this: `Cargo.toml` (also of
+`crates/rqbit` and `desktop/src-tauri`),
 `error.rs`, `lib.rs`, `listen.rs`, `session.rs`, `stream_connect.rs`, `vectored_traits.rs`,
 `tests/e2e.rs`, `tests/mod.rs`.
 

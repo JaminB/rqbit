@@ -84,17 +84,23 @@ async fn a_file_regex_is_refused() -> anyhow::Result<()> {
         ..Default::default()
     };
     let session = Session::new_with_opts(dir.path().join("out"), o).await?;
-    let o = AddTorrentOptions {
-        only_files_regex: Some("b".into()),
-        ..Default::default()
-    };
-    let r = session
-        .add_torrent(AddTorrent::from_bytes(torrent.as_bytes()?), Some(o))
-        .await;
-    let e = format!("{:#}", r.err().expect("refused"));
-    assert!(
-        e.contains("only_files_regex") && e.contains("`file-regex`"),
-        "{e}"
-    );
+    // The magnet has no peers: without the refusal it would wait for them.
+    let magnet = format!("magnet:?xt=urn:btih:{}", "a".repeat(40));
+    for add in [
+        AddTorrent::from_bytes(torrent.as_bytes()?),
+        AddTorrent::from_url(magnet),
+    ] {
+        let o = AddTorrentOptions {
+            only_files_regex: Some("b".into()),
+            ..Default::default()
+        };
+        let r = session.add_torrent(add, Some(o));
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), r).await?;
+        let e = format!("{:#}", r.err().expect("refused"));
+        assert!(
+            e.contains("only_files_regex") && e.contains("`file-regex`"),
+            "{e}"
+        );
+    }
     Ok(())
 }

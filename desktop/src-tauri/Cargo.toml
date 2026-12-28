@@ -23,8 +23,12 @@ librqbit = { workspace = true, features = [
     "webui",
     "upnp-serve-adapter",
     "prometheus",
-    "default-tls"
-
+    "default-tls",
+    # What librqbit has by default, and a build without its defaults has to name.
+    "file-regex",
+    "utp",
+    "upnp",
+    "blocklist",
 ] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 anyhow.workspace = true
