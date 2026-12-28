@@ -18,7 +18,7 @@ Files under `crates/librqbit/src` were modified by JaminB (2026-12):
 - tests: `piece_tracker_review_tests.rs`, `piece_tracker_review2_tests.rs`,
   `piece_tracker_review3_tests.rs`, `piece_tracker_review4_tests.rs`,
   `piece_tracker_whole_tests.rs`, `tests/e2e_helpers.rs`, `tests/e2e_local_peer.rs`, `tests/e2e.rs`,
-  `tests/mod.rs`, `tests/test_util.rs`, `tests/certs/`
+  `tests/mod.rs`, `tests/test_util.rs`, `tests/not_built.rs`, `tests/certs/`
 
 In short:
 
@@ -55,6 +55,36 @@ In short:
 
 With no stream waiting and no local peer, downloads behave as upstream.
 
+## Features that can be left out
+
+Four parts of `crates/librqbit` are now behind features. All four are in `default`, so a build with
+the default features has what it had.
+
+| feature | what it holds | refused without it |
+|---|---|---|
+| `file-regex` | choosing files by a regular expression | `only_files_regex` |
+| `utp` | uTP, `librqbit-utp` | a listener mode with uTP |
+| `upnp` | port forwarding by UPnP, `librqbit-upnp` | `enable_upnp_port_forwarding` |
+| `blocklist` | the lists of addresses to block or to allow | `blocklist_url`, `allowlist_url` |
+
+- An option whose feature is not in the build is refused with an error that names both. It is never
+  passed over: a blocklist ignored in silence would let in whom it names.
+- Without `utp` its types cannot be made, so `utp_opts` can only be `None`. No public field is gone.
+- `http-api` brings the crate `regex` in by itself, for `CORS_ALLOW_REGEXP`.
+- The example `simulate_traffic` needs `utp`.
+- Who builds with `default-features = false` has to name the features they use. In this repository that
+  is `crates/rqbit` and `desktop/src-tauri`, through the workspace. They are not changed here, so until
+  they name them they refuse these options.
+- TCP, DHT, trackers, the SOCKS proxy and the local peer do not depend on any of the four.
+
+New files: `utp.rs`, `ip_ranges_off.rs`, `tests/not_built.rs`. Changed for this: `Cargo.toml`,
+`error.rs`, `lib.rs`, `listen.rs`, `session.rs`, `stream_connect.rs`, `vectored_traits.rs`,
+`tests/e2e.rs`, `tests/mod.rs`.
+
+What each saves in the Mote bridge's Windows release build, left out alone (2026-12-28; bytes, source paths not
+shortened): `file-regex` 939,008, `utp` 125,952, `upnp` 124,416, `blocklist` 23,552. All four: 1,218,048 of
+6,879,744. `regex-automata` stays in the bridge's lock file, through `librqbit-lsd` and `bstr`.
+
 ## Known limits
 
 - A peer that sends bad data for a shared piece is not identified; the piece is fetched
@@ -75,6 +105,8 @@ With no stream waiting and no local peer, downloads behave as upstream.
 - `test_e2e_download_utp` and `test_e2e_download_tcp` may fail on a slow disk, when tasks are still
   alive after the 15 s they get to end. Alternating with the code before the local peer, on a disk
   that blocked for up to a minute: uTP failed 3 of 8 with it and 3 of 8 without, TCP 1 of 3 and 2 of 3.
+  Beside builds on 2026-12-28, by other time limits too: one or both failed in 5 of 8 rounds with the features and
+  the Android roots and in 5 of 8 before both; uTP alone in 3 of 10 with the roots and in 2 of 10 before.
 
 ## Measured (2026-12-27)
 
