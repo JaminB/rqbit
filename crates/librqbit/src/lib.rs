@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: exports InflightHolder and InflightWalker, LocalPeer.
+// Modified by JaminB, 2026: exports InflightHolder and InflightWalker, LocalPeer, WayOut and Tie.
 
 //!
 //! This crate provides everything necessary to download [torrents](https://en.wikipedia.org/wiki/BitTorrent).
@@ -118,6 +118,7 @@ pub use clone_to_owned::CloneToOwned;
 pub use librqbit_core::magnet::*;
 pub use librqbit_core::peer_id::*;
 pub use librqbit_core::torrent_metainfo::*;
+pub use librqbit_dualstack_sockets::{Tie, WayOut};
 
 #[cfg(test)]
 mod tests;

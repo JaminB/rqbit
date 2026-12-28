@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: Shut.
+
 use std::time::Duration;
 
 use bencode::SerializeError;
@@ -50,6 +52,8 @@ pub enum Error {
 
     #[error("error sending: {0:#}")]
     Send(#[source] std::io::Error),
+    #[error("there is no way out now")]
+    Shut,
     #[error("error in recv: {0:#}")]
     Recv(#[source] std::io::Error),
 

@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: asks nothing while the way out is shut, and blames no node for it.
+
 use std::{
     cmp::Reverse,
     net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -34,7 +36,7 @@ use librqbit_core::{
     peer_id::generate_azereus_style,
     spawn_utils::{spawn, spawn_with_cancel},
 };
-use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
+use librqbit_dualstack_sockets::{BindDevice, Tied, UdpSocket};
 use parking_lot::RwLock;
 
 use serde::Serialize;
@@ -179,7 +181,7 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksFindNodes {
         let mut table = req.dht.get_table_for_addr(addr).write();
         if resp.is_ok() {
             table.mark_response(&target_node, now());
-        } else {
+        } else if !matches!(resp, Err(Error::Shut)) {
             table.mark_error(&target_node);
         }
     }
@@ -348,25 +350,23 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
             async move {
                 let this = &this;
                 // Looper adds root nodes to the queue every 60 seconds.
-                let looper = {
-                    async move {
-                        let mut iteration = 0;
-                        loop {
-                            trace!("iteration {}", iteration);
-                            let sleep = match this.get_peers_root(is_v4) {
-                                Ok(0) => Duration::from_secs(1),
-                                Ok(n) if n < 8 => REQUERY_INTERVAL / 8 * (n as u32),
-                                Ok(_) => REQUERY_INTERVAL,
-                                Err(e) => {
-                                    error!("dht: error in get_peers_root(): {e:#}");
-                                    return Err::<(), crate::Error>(e);
-                                }
-                            };
-                            tokio::time::sleep(sleep).await;
-                            iteration += 1;
-                        }
+                let looper = this.dht.way.while_open(|| async move {
+                    let mut iteration = 0;
+                    loop {
+                        trace!("iteration {}", iteration);
+                        let sleep = match this.get_peers_root(is_v4) {
+                            Ok(0) => Duration::from_secs(1),
+                            Ok(n) if n < 8 => REQUERY_INTERVAL / 8 * (n as u32),
+                            Ok(_) => REQUERY_INTERVAL,
+                            Err(e) => {
+                                error!("dht: error in get_peers_root(): {e:#}");
+                                return Err::<(), crate::Error>(e);
+                            }
+                        };
+                        tokio::time::sleep(sleep).await;
+                        iteration += 1;
                     }
-                };
+                });
                 tokio::pin!(looper);
 
                 let mut futs = FuturesUnordered::new();
@@ -444,7 +444,9 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
                 return Err(Error::ErrorResponse);
             }
             Err(e) => {
-                self.mark_node_error(addr);
+                if !matches!(e, Error::Shut) {
+                    self.mark_node_error(addr);
+                }
                 return Err(e);
             }
         };
@@ -570,6 +572,17 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
     }
 }
 
+struct Forget<'a>(
+    &'a DashMap<(u16, SocketAddr), OutstandingRequest>,
+    (u16, SocketAddr),
+);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
+}
+
 pub struct DhtState {
     id: Id20,
     next_transaction_id: AtomicU16,
@@ -590,9 +603,13 @@ pub struct DhtState {
     cancellation_token: CancellationToken,
 
     pub(crate) peer_store: PeerStore,
+
+    /// The way out, as the socket sees it.
+    way: Tied,
 }
 
 impl DhtState {
+    #[allow(clippy::too_many_arguments)]
     fn new_internal(
         id: Id20,
         sender: UnboundedSender<WorkerSendRequest>,
@@ -601,6 +618,7 @@ impl DhtState {
         listen_addr: SocketAddr,
         peer_store: PeerStore,
         cancellation_token: CancellationToken,
+        way: Tied,
     ) -> Self {
         let routing_table_v4 = routing_table_v4.unwrap_or_else(|| RoutingTable::new(id, None));
         let routing_table_v6 = routing_table_v6.unwrap_or_else(|| RoutingTable::new(id, None));
@@ -615,16 +633,31 @@ impl DhtState {
             rate_limiter: make_rate_limiter(),
             peer_store,
             cancellation_token,
+            way,
         }
     }
 
+    /// `Error::Shut` says nothing about the node.
     async fn request(&self, request: Request, addr: SocketAddr) -> crate::Result<ResponseOrError> {
+        self.way
+            .once(self.request_while_open(request, addr))
+            .await
+            .map_err(|_| Error::Shut)?
+    }
+
+    async fn request_while_open(
+        &self,
+        request: Request,
+        addr: SocketAddr,
+    ) -> crate::Result<ResponseOrError> {
         self.rate_limiter.acquire_one().await;
         let (tid, message) = self.create_request(request, addr);
         let key = (tid, addr);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.inflight_by_transaction_id
             .insert(key, OutstandingRequest { done: tx });
+        // Also when this is dropped, as the way out changes.
+        let _forget = Forget(&self.inflight_by_transaction_id, key);
         trace!("sending {message:?}");
         match self.worker_sender.send(WorkerSendRequest {
             our_tid: Some(tid),
@@ -1027,7 +1060,9 @@ impl DhtWorker {
         (|| self.bootstrap_hostname(addr))
             .retry(backoff)
             .notify(|error, retry_in| {
-                warn!(?retry_in, ?addr, "error in bootstrap: {error:#}");
+                if self.dht.way.now().is_ok() {
+                    warn!(?retry_in, ?addr, "error in bootstrap: {error:#}");
+                }
             })
             .instrument(debug_span!("bootstrap", hostname = addr))
             .await
@@ -1037,7 +1072,11 @@ impl DhtWorker {
         let mut futs = FuturesUnordered::new();
 
         for addr in bootstrap_addrs.iter() {
-            futs.push(self.bootstrap_hostname_with_backoff(addr));
+            futs.push(
+                self.dht
+                    .way
+                    .while_open(|| self.bootstrap_hostname_with_backoff(addr)),
+            );
         }
         let mut successes = 0;
         while let Some(resp) = futs.next().await {
@@ -1149,6 +1188,7 @@ impl DhtWorker {
                             Ok(_) => {
                                 table.write().mark_response(&id, now());
                             },
+                            Err(Error::Shut) => {}
                             Err(e) => {
                                 table.write().mark_error(&id);
                                 debug!("error: {e:#}");
@@ -1249,14 +1289,19 @@ impl DhtWorker {
         }
         .instrument(debug_span!("dht_response_reader"));
 
-        let pinger_v4 = self.pinger(true).instrument(debug_span!("pinger_v4"));
-        let bucket_refresher_v4 = self
-            .bucket_refresher(true)
+        let way = &self.dht.way;
+        let pinger_v4 = way
+            .while_open(|| self.pinger(true))
+            .instrument(debug_span!("pinger_v4"));
+        let bucket_refresher_v4 = way
+            .while_open(|| self.bucket_refresher(true))
             .instrument(debug_span!("bucket_refresher_v4"));
 
-        let pinger_v6 = self.pinger(false).instrument(debug_span!("pinger_v6"));
-        let bucket_refresher_v6 = self
-            .bucket_refresher(false)
+        let pinger_v6 = way
+            .while_open(|| self.pinger(false))
+            .instrument(debug_span!("pinger_v6"));
+        let bucket_refresher_v6 = way
+            .while_open(|| self.bucket_refresher(false))
             .instrument(debug_span!("bucket_refresher_v6"));
 
         tokio::pin!(framer);
@@ -1354,6 +1399,7 @@ impl DhtState {
                 listen_addr,
                 config.peer_store.unwrap_or_else(|| PeerStore::new(peer_id)),
                 token,
+                socket.tied(),
             ));
 
             spawn_with_cancel(
@@ -1419,6 +1465,9 @@ impl FromSocketAddr for SocketAddrV6 {
         }
     }
 }
+
+#[cfg(test)]
+mod way_out_tests;
 
 #[cfg(test)]
 mod tests {

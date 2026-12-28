@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: uTP as a feature.
+// Modified by JaminB, 2026: uTP as a feature, Shut.
 
 use governor::InsufficientCapacity;
 use peer_binary_protocol::MessageDeserializeError;
@@ -23,6 +23,8 @@ pub enum Error {
         tcp: librqbit_dualstack_sockets::Error,
         utp: crate::utp::Error,
     },
+    #[error("there is no way out now")]
+    Shut,
     #[error("uTP disabled")]
     UtpDisabled,
     #[error("TCP connections disabled")]

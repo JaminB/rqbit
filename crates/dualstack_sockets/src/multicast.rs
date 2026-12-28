@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: joins its groups only while there is a way out.
+
 #[cfg(test)]
 mod tests;
 
@@ -9,10 +11,11 @@ use std::{
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use socket2::SockRef;
+use tokio::sync::OnceCell;
 use tracing::{debug, trace};
 
 use crate::{
-    BindDevice, BindOpts, Error, UdpSocket,
+    BindDevice, BindOpts, Error, Tied, UdpSocket,
     addr::{Ipv6AddrExt, WithScopeId},
 };
 
@@ -24,6 +27,7 @@ pub struct MulticastUdpSocket {
     ipv6_site_local: SocketAddrV6,
     ipv6_link_local: Option<SocketAddrV6>,
     nics: Vec<NetworkInterface>,
+    joined: OnceCell<()>,
 }
 
 impl MulticastUdpSocket {
@@ -45,7 +49,7 @@ impl MulticastUdpSocket {
         let nics = network_interface::NetworkInterface::show()
             .into_iter()
             .flatten()
-            .filter(|nic| bind_device.is_none_or(|bd| bd.index().get() == nic.index))
+            .filter(|nic| bind_device.is_none_or(|bd| bd.is_on(nic)))
             .collect::<Vec<_>>();
         if nics.is_empty() {
             return Err(Error::NoNics);
@@ -62,9 +66,23 @@ impl MulticastUdpSocket {
             ipv6_link_local: ipv6_link_local_addr,
             ipv6_site_local: ipv6_site_local_addr,
             nics,
+            joined: OnceCell::new(),
         };
-        sock.bind_multicast().await?;
+        // The system tells the router of a join: while shut it waits for the opening, in `recv_from`.
+        if sock.tied().now().is_ok() {
+            sock.bind_multicast().await?;
+            let _ = sock.joined.set(());
+        }
         Ok(sock)
+    }
+
+    pub fn tied(&self) -> Tied {
+        self.sock.tied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn joined(&self) -> bool {
+        self.joined.initialized()
     }
 
     pub fn nics(&self) -> &[NetworkInterface] {
@@ -72,6 +90,16 @@ impl MulticastUdpSocket {
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        if !self.joined.initialized() {
+            self.tied().ready().await;
+            self.joined
+                .get_or_init(|| async {
+                    if let Err(e) = self.bind_multicast().await {
+                        debug!("{e:#}");
+                    }
+                })
+                .await;
+        }
         self.sock.recv_from(buf).await
     }
 

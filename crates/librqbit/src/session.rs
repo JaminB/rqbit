@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: the local peer, and options whose feature is not built.
+// Modified by JaminB, 2026: the local peer, options whose feature is not built, and the way out.
 
 use std::{
     borrow::Cow,
@@ -64,7 +64,7 @@ use librqbit_core::{
     spawn_utils::spawn_with_cancel,
     torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info},
 };
-use librqbit_dualstack_sockets::BindDevice;
+use librqbit_dualstack_sockets::{BindDevice, Tied, WayOut};
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
 use parking_lot::RwLock;
 use peer_binary_protocol::Handshake;
@@ -120,6 +120,8 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
+    /// The way out, as the sockets of `reqwest_client` see it.
+    http_way: Tied,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -160,6 +162,19 @@ pub struct Session {
 /// https://nyaa.si/download/1234567.torrent.
 fn is_bare_info_hash(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A list on the network cannot be had while the way out is shut. The session is refused then, never made without it.
+async fn load_ip_ranges(
+    way: &Tied,
+    client: &reqwest::Client,
+    url: &str,
+) -> anyhow::Result<IpRanges> {
+    let load = IpRanges::load_from_url(client, url);
+    if url.starts_with("file:") {
+        return load.await;
+    }
+    way.once(load).await?
 }
 
 async fn torrent_from_url(
@@ -483,6 +498,10 @@ pub struct SessionOptions {
     /// On OSX will use IP(V6)_BOUND_IF, on Linux will use SO_BINDTODEVICE.
     pub bind_device_name: Option<String>,
 
+    /// Whether the session may reach the network, and by what; the caller shuts and opens it. A session made while
+    /// it is shut sends nothing until it is opened. Not together with `bind_device_name`.
+    pub way_out: Option<WayOut>,
+
     /// Disable tracker communication
     pub disable_trackers: bool,
 
@@ -545,6 +564,7 @@ impl Default for SessionOptions {
         Self {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
+            way_out: None,
             disable_trackers: false,
             fastresume: false,
             persistence: None,
@@ -640,13 +660,20 @@ impl Session {
                 warn!("uploading disabled");
             }
 
-            let bind_device = match opts.bind_device_name.as_ref() {
-                Some(name) => Some(
+            let bind_device = match (opts.bind_device_name.as_ref(), opts.way_out.take()) {
+                (Some(_), Some(_)) => bail!("way_out and bind_device_name exclude each other"),
+                (Some(name), None) => Some(
                     BindDevice::new_from_name(name)
                         .with_context(|| format!("error creating bind device {name}"))?,
                 ),
-                None => None,
+                (None, Some(way)) => Some(way.into()),
+                (None, None) => None,
             };
+            // The HTTP client is not tied by the way out's tie, so it may be used only while there is none.
+            let http_way = bind_device
+                .as_ref()
+                .map(|bd| bd.way().untied())
+                .unwrap_or_default();
 
             let listen_result = if let Some(listen_opts) = opts.listen.take() {
                 Some(
@@ -807,7 +834,7 @@ impl Session {
 
             let blocklist = if let Some(blocklist_url) = opts.blocklist_url {
                 info!(url = blocklist_url, "loading p2p blocklist");
-                let bl = IpRanges::load_from_url(&reqwest_client, &blocklist_url)
+                let bl = load_ip_ranges(&http_way, &reqwest_client, &blocklist_url)
                     .await
                     .with_context(|| format!("error reading blocklist from {blocklist_url}"))?;
                 info!(len = bl.len(), "loaded blocklist");
@@ -818,7 +845,7 @@ impl Session {
 
             let allowlist = if let Some(allowlist_url) = opts.allowlist_url {
                 info!(url = allowlist_url, "loading p2p allowlist");
-                let al = IpRanges::load_from_url(&reqwest_client, &allowlist_url)
+                let al = load_ip_ranges(&http_way, &reqwest_client, &allowlist_url)
                     .await
                     .with_context(|| format!("error reading allowlist from {allowlist_url}"))?;
                 info!(len = al.len(), "loaded allowlist");
@@ -862,6 +889,7 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
+                http_way: http_way.clone(),
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -920,11 +948,16 @@ impl Session {
                     && let Some(announce_port) = listen.announce_port
                 {
                     info!(port = announce_port, "starting UPnP port forwarder");
-                    let bind_device = bind_device.clone();
+                    let (way, bind_device) = (http_way, bind_device.clone());
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
                         "upnp_forward",
-                        Self::task_upnp_port_forwarder(announce_port, bind_device),
+                        async move {
+                            way.while_open(|| {
+                                Self::task_upnp_port_forwarder(announce_port, bind_device.clone())
+                            })
+                            .await
+                        },
                     );
                 }
             }
@@ -1203,7 +1236,9 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            torrent_from_url(&self.reqwest_client, &url).await?
+                            self.http_way
+                                .once(torrent_from_url(&self.reqwest_client, &url))
+                                .await??
                         }
                         AddTorrent::Url(url) => {
                             bail!(
@@ -1660,6 +1695,7 @@ impl Session {
             force_tracker_interval,
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
+            self.http_way.clone(),
             self.udp_tracker_client.clone(),
         );
 

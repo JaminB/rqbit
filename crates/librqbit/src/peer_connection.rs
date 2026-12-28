@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: test hooks of the test seeders; a peer over a pipe.
+// Modified by JaminB, 2026: test hooks of the test seeders; a peer over a pipe; no dial while the way out is shut.
 
 use std::{
     net::SocketAddr,
@@ -237,7 +237,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .connect_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
 
-        let now = Instant::now();
+        let mut now = Instant::now();
         let (ckind, mut read, mut write): (_, BoxAsyncReadVectored, BoxAsyncWrite) = match pipe {
             Some(pipe) => {
                 let (r, w) = tokio::io::split(pipe);
@@ -247,14 +247,20 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     Box::new(w),
                 )
             }
-            None => {
-                with_timeout(
+            // While the way out is shut this waits, and no failure of the peer is counted.
+            None => loop {
+                self.connector.ready().await;
+                now = Instant::now();
+                let connected = with_timeout(
                     "connecting",
                     connect_timeout,
                     self.connector.connect(self.addr),
                 )
-                .await?
-            }
+                .await;
+                if !matches!(connected, Err(Error::Shut)) {
+                    break connected?;
+                }
+            },
         };
 
         async move {

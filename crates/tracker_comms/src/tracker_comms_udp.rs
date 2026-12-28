@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: knows the way out of its socket.
+
 use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::CStr,
@@ -8,7 +10,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use librqbit_core::{hash_id::Id20, spawn_utils::spawn_with_cancel};
-use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
+use librqbit_dualstack_sockets::{BindDevice, Tied, UdpSocket};
 use parking_lot::RwLock;
 use rand::RngExt;
 use tokio_util::sync::CancellationToken;
@@ -234,6 +236,8 @@ impl Response {
 struct ConnectionIdMeta {
     id: ConnectionId,
     created: Instant,
+    /// The tracker gave the id to the address we had then.
+    way: u64,
 }
 
 #[derive(Default)]
@@ -244,6 +248,7 @@ struct ClientLocked {
 
 struct ClientShared {
     sock: UdpSocket,
+    way: Tied,
     locked: RwLock<ClientLocked>,
 }
 
@@ -281,6 +286,7 @@ impl UdpTrackerClient {
 
         let client = Self {
             state: Arc::new(ClientShared {
+                way: sock.tied(),
                 sock,
                 locked: RwLock::new(Default::default()),
             }),
@@ -292,6 +298,10 @@ impl UdpTrackerClient {
         });
 
         Ok(client)
+    }
+
+    pub(crate) fn way(&self) -> &Tied {
+        &self.state.way
     }
 
     async fn run(self) -> anyhow::Result<()> {
@@ -331,7 +341,9 @@ impl UdpTrackerClient {
     }
 
     async fn get_connection_id(&self, addr: SocketAddr) -> anyhow::Result<ConnectionId> {
+        let way = self.state.way.number();
         if let Some(m) = self.state.locked.read().connections.get(&addr)
+            && m.way == way
             && m.created.elapsed() < Duration::from_secs(60)
         {
             return Ok(m.id);
@@ -345,6 +357,7 @@ impl UdpTrackerClient {
                     ConnectionIdMeta {
                         id: connection_id,
                         created: Instant::now(),
+                        way,
                     },
                 );
                 Ok(connection_id)

@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: the way out.
+
 #[cfg(test)]
 mod tests;
 
@@ -6,6 +8,7 @@ mod connect;
 mod error;
 mod multicast;
 mod traits;
+mod way_out;
 pub use error::{Error, Result};
 
 use crate::socket::MaybeDualstackSocket;
@@ -20,6 +23,7 @@ pub use connect::{ConnectOpts, tcp_connect};
 pub use multicast::{MulticastOpts, MulticastUdpSocket};
 pub use socket::BindOpts;
 pub use traits::PollSendToVectored;
+pub use way_out::{Tie, Tied, WayOut};
 
 #[cfg(feature = "axum")]
 pub use socket::axum::WrappedSocketAddr;

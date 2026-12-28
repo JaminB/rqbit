@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: nothing is looked up or announced while the way out is shut.
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
@@ -25,6 +27,7 @@ use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
+use librqbit_dualstack_sockets::Tied;
 
 pub struct TrackerComms {
     info_hash: Id20,
@@ -35,6 +38,8 @@ pub struct TrackerComms {
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
     reqwest_client: reqwest::Client,
+    /// The way out, as the sockets of `reqwest_client` see it.
+    http_way: Tied,
     key: u32,
 }
 
@@ -148,6 +153,7 @@ impl TrackerComms {
         force_interval: Option<Duration>,
         announce_port: u16,
         reqwest_client: reqwest::Client,
+        http_way: Tied,
         udp_client: UdpTrackerClient,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
@@ -180,6 +186,7 @@ impl TrackerComms {
                 tx,
                 announce_port,
                 reqwest_client,
+                http_way,
                 key: rand::random(),
             });
             let mut futures = FuturesUnordered::new();
@@ -236,11 +243,18 @@ impl TrackerComms {
     }
 
     async fn task_single_tracker_monitor_http(&self, tracker_url: Url) -> anyhow::Result<()> {
+        // Begun anew at each opening, so the tracker is told of an address that may be new.
+        self.http_way
+            .while_open(|| self.monitor_http(&tracker_url))
+            .await
+    }
+
+    async fn monitor_http(&self, tracker_url: &Url) -> anyhow::Result<()> {
         trace!(url=%tracker_url, "starting monitor");
         let mut event = Some(tracker_comms_http::TrackerRequestEvent::Started);
 
         loop {
-            let interval = (|| self.tracker_one_request_http(&tracker_url, event))
+            let interval = (|| self.tracker_one_request_http(tracker_url, event))
                 .retry(
                     ExponentialBuilder::new()
                         .without_max_times()
@@ -323,6 +337,13 @@ impl TrackerComms {
         url: Url,
         client: UdpTrackerClient,
     ) -> anyhow::Result<()> {
+        client
+            .way()
+            .while_open(|| self.monitor_udp(&url, &client))
+            .await
+    }
+
+    async fn monitor_udp(&self, url: &Url, client: &UdpTrackerClient) -> anyhow::Result<()> {
         if url.scheme() != "udp" {
             bail!("expected UDP scheme in {}", url);
         }
@@ -361,7 +382,7 @@ impl TrackerComms {
             match addrs {
                 UdpTrackerResolveResult::One(addr) => {
                     match self
-                        .tracker_one_request_udp(addr, &client)
+                        .tracker_one_request_udp(addr, client)
                         .instrument(trace_span!("udp request", ?addr))
                         .await
                     {
@@ -373,9 +394,9 @@ impl TrackerComms {
                 }
                 UdpTrackerResolveResult::Two(v4, v6) => {
                     let (r4, r6) = tokio::join!(
-                        self.tracker_one_request_udp(v4.into(), &client)
+                        self.tracker_one_request_udp(v4.into(), client)
                             .instrument(trace_span!("udp request", addr=?v4)),
-                        self.tracker_one_request_udp(v6.into(), &client)
+                        self.tracker_one_request_udp(v6.into(), client)
                             .instrument(trace_span!("udp request", addr=?v6))
                     );
                     sleep_interval = Some(

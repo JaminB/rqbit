@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: `way_out` of the session options.
+
 use std::{
     collections::HashSet,
     io,
@@ -657,6 +659,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
             }),
         }),
         bind_device_name: opts.bind_device_name.take(),
+        way_out: None,
         default_storage_factory: Some({
             fn wrap<S: StorageFactory + Clone>(s: S) -> impl StorageFactory {
                 #[cfg(feature = "debug_slow_disk")]
