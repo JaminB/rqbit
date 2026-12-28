@@ -1806,21 +1806,29 @@ async fn a_lender_with_bad_pieces_is_left_alone() -> anyhow::Result<()> {
         ..lends(KIB, 2)
     });
     c.t.set_local_peer(Some(lender(&seed)))?;
+    // The piece each connection failed with (its first), and what had been asked by its end.
+    let mut failed: Vec<(u32, usize)> = vec![];
     for n in 1..=3 {
         wait_for("a connection", 5, || seed.conns.load(SeqCst) == n).await?;
         let gone = || Arc::strong_count(&seed) == 2;
         wait_for("it is dropped", 5, gone).await?;
+        let asked = seed.asked();
+        let before = failed.last().map_or(0, |f| f.1);
+        failed.push((asked[before], asked.len()));
         c.session.pause(&c.t).await?;
         c.session.unpause(&c.t).await?;
     }
     c.t.set_local_peer(Some(lender(&seed)))?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     ensure!(seed.conns.load(SeqCst) == 3);
-    let mut fetched = seed.fetched.lock().unwrap().clone();
-    let n = fetched.len();
-    fetched.sort_unstable();
-    fetched.dedup();
-    ensure!(fetched.len() == n && n >= 3, "{fetched:?} of {n}");
+    // The next one may be asked twice: the first time while the one before it was being checked.
+    let asked = seed.asked();
+    for (piece, end) in failed {
+        ensure!(
+            !asked[end..].contains(&piece),
+            "{piece} failed and was asked again: {asked:?}"
+        );
+    }
     Ok(())
 }
 
