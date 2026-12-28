@@ -40,7 +40,8 @@ impl std::fmt::Display for ConnectionKind {
 
 pub struct ConnectionOptions {
     // socks5://[username:password@]host:port
-    // If set, all outgoing connections will go through the proxy over TCP.
+    // If set, all outgoing connections will go through the proxy over TCP. What cannot is refused as the session is
+    // made: a DHT, a listener, local service discovery. UDP trackers are not asked.
     pub proxy_url: Option<String>,
     // TCP outgoing connections are enabled by default
     pub enable_tcp: bool,
@@ -57,7 +58,7 @@ impl Default for ConnectionOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct SocksProxyConfig {
     pub host: String,
     pub port: u16,
@@ -73,6 +74,13 @@ pub(crate) struct StreamConnectorArgs {
     pub ipv4_only: bool,
 }
 
+/// Neither address nor login gets into a log.
+impl std::fmt::Debug for SocksProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SocksProxyConfig")
+    }
+}
+
 impl SocksProxyConfig {
     /// socks5h:// resolves hostnames via the proxy; socks5:// resolves them locally.
     pub fn parse(url: &str) -> anyhow::Result<Self> {
@@ -83,9 +91,17 @@ impl SocksProxyConfig {
         }
         let host = url.host_str().context("missing host")?;
         let port = url.port().context("missing port")?;
-        let up = url
-            .password()
-            .map(|p| (url.username().to_owned(), p.to_owned()));
+        let decoded = |s| {
+            anyhow::Ok(
+                urlencoding::decode(s)
+                    .context("the login is no UTF-8")?
+                    .into_owned(),
+            )
+        };
+        let up = match url.password() {
+            Some(p) => Some((decoded(url.username())?, decoded(p)?)),
+            None => None,
+        };
         Ok(Self {
             host: host.to_owned(),
             port,
@@ -389,6 +405,15 @@ mod tests {
             c.username_password,
             Some(("user".to_owned(), "pass".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_login_is_decoded() {
+        let c = SocksProxyConfig::parse("socks5://a%3Ab:p%40s%20s@myhost:1234").unwrap();
+        let login = Some(("a:b".to_owned(), "p@s s".to_owned()));
+        assert_eq!(c.username_password, login);
+        assert!(!format!("{c:?}").contains("p@s"));
+        assert!(SocksProxyConfig::parse("socks5://a:%ff@myhost:1234").is_err());
     }
 
     #[test]

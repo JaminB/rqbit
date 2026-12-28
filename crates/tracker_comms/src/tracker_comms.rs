@@ -88,14 +88,14 @@ impl TorrentStatsProvider for () {
 type Sender = tokio::sync::mpsc::Sender<SocketAddr>;
 
 enum SupportedTracker {
-    Udp(Url),
+    Udp(Url, UdpTrackerClient),
     Http(Url),
 }
 
 impl std::fmt::Debug for SupportedTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SupportedTracker::Udp(u) => std::fmt::Display::fmt(u, f),
+            SupportedTracker::Udp(u, _) => std::fmt::Display::fmt(u, f),
             SupportedTracker::Http(u) => std::fmt::Display::fmt(u, f),
         }
     }
@@ -154,13 +154,20 @@ impl TrackerComms {
         announce_port: u16,
         reqwest_client: reqwest::Client,
         http_way: Tied,
-        udp_client: UdpTrackerClient,
+        // None: `udp:` trackers are not asked.
+        udp_client: Option<UdpTrackerClient>,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
             .into_iter()
             .filter_map(|t| match t.scheme() {
                 "http" | "https" => Some(SupportedTracker::Http(t)),
-                "udp" => Some(SupportedTracker::Udp(t)),
+                "udp" => match &udp_client {
+                    Some(client) => Some(SupportedTracker::Udp(t, client.clone())),
+                    None => {
+                        debug!("a UDP tracker is not asked");
+                        None
+                    }
+                },
                 _ => {
                     debug!("unsupported tracker URL: {}", t);
                     None
@@ -191,7 +198,7 @@ impl TrackerComms {
             });
             let mut futures = FuturesUnordered::new();
             for tracker in trackers {
-                futures.push(comms.add_tracker(tracker, &udp_client))
+                futures.push(comms.add_tracker(tracker))
             }
             while !(futures.is_empty()) {
                 tokio::select! {
@@ -215,16 +222,15 @@ impl TrackerComms {
     fn add_tracker(
         &self,
         url: SupportedTracker,
-        client: &UdpTrackerClient,
     ) -> Either<
         impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send,
         impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send,
     > {
         let info_hash = self.info_hash;
         match url {
-            SupportedTracker::Udp(url) => {
+            SupportedTracker::Udp(url, client) => {
                 let span = debug_span!(parent: None, "udp_tracker", tracker = %url, info_hash = ?info_hash);
-                self.task_single_tracker_monitor_udp(url, client.clone())
+                self.task_single_tracker_monitor_udp(url, client)
                     .instrument(span)
                     .right_future()
             }

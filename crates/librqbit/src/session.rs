@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: the local peer, options whose feature is not built, and the way out.
+// Modified by JaminB, 2026: the local peer, options whose feature is not built, the way out, and nothing beside the proxy.
 
 use std::{
     borrow::Cow,
@@ -122,7 +122,8 @@ pub struct Session {
     reqwest_client: reqwest::Client,
     /// The way out, as the sockets of `reqwest_client` see it.
     http_way: Tied,
-    udp_tracker_client: UdpTrackerClient,
+    /// None behind a proxy, which carries no UDP.
+    udp_tracker_client: Option<UdpTrackerClient>,
     disable_trackers: bool,
 
     // Lifecycle management
@@ -211,6 +212,26 @@ fn not_built<T>(option: &str, feature: &str) -> anyhow::Result<T> {
 
 /// Before anything of the session starts. (`only_files_regex` comes with a torrent: refused as it
 /// is added.)
+/// They do not go through the proxy, so they would show our own address. `proxy_url` with one of them is an error, never
+/// a session that does without it in silence.
+fn refuse_what_goes_beside_the_proxy(opts: &SessionOptions) -> anyhow::Result<()> {
+    if opts.connect.as_ref().is_none_or(|c| c.proxy_url.is_none()) {
+        return Ok(());
+    }
+    let asked = [
+        (opts.dht.is_some(), "dht"),
+        (opts.listen.is_some(), "listen"),
+        (
+            !opts.disable_local_service_discovery,
+            "local service discovery",
+        ),
+    ];
+    match asked.iter().find(|(asked, _)| *asked) {
+        Some((_, option)) => bail!("proxy_url is set, and {option} would go beside the proxy"),
+        None => Ok(()),
+    }
+}
+
 fn refuse_what_is_not_built(opts: &SessionOptions) -> anyhow::Result<()> {
     let listen = opts.listen.as_ref();
     let asked = [
@@ -650,6 +671,7 @@ impl Session {
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         async move {
             refuse_what_is_not_built(&opts)?;
+            refuse_what_goes_beside_the_proxy(&opts)?;
             let peer_id = opts
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
@@ -779,10 +801,10 @@ impl Session {
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
             let proxy_config = match proxy_url {
-                Some(pu) => Some(
-                    SocksProxyConfig::parse(pu)
-                        .with_context(|| format!("error parsing proxy url {pu}"))?,
-                ),
+                // The address is in no error: a login may be in it.
+                Some(pu) => {
+                    Some(SocksProxyConfig::parse(pu).context("error parsing the proxy URL")?)
+                }
                 None => None,
             };
 
@@ -854,9 +876,15 @@ impl Session {
                 None
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
-                .await
-                .context("error creating UDP tracker client")?;
+            let udp_tracker_client = if proxy_url.is_some() {
+                None
+            } else {
+                Some(
+                    UdpTrackerClient::new(token.clone(), bind_device.as_ref())
+                        .await
+                        .context("error creating UDP tracker client")?,
+                )
+            };
 
             let lsd = {
                 if opts.disable_local_service_discovery {

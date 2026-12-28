@@ -71,7 +71,7 @@ async fn announce(way: &WayOut, trackers: &[String]) {
         4240,
         reqwest::Client::builder().no_proxy().build().unwrap(),
         way.untied(),
-        udp,
+        Some(udp),
     )
     .unwrap();
     tokio::spawn(async move { while peers.next().await.is_some() {} });
