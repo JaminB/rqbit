@@ -87,7 +87,8 @@ impl SocksProxyConfig {
         let url = ::url::Url::parse(url).context("invalid proxy URL")?;
         match url.scheme() {
             "socks5" | "socks5h" => {}
-            other => anyhow::bail!("unsupported proxy URL scheme \"{other}\""),
+            // Of `login:password@host` the login is taken for the scheme.
+            _ => anyhow::bail!("unsupported proxy URL scheme, expected socks5 or socks5h"),
         }
         let host = url.host_str().context("missing host")?;
         let port = url.port().context("missing port")?;
