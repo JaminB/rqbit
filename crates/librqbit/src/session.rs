@@ -210,6 +210,18 @@ fn refuse_what_is_not_built(opts: &SessionOptions) -> anyhow::Result<()> {
             "enable_upnp_port_forwarding",
             "upnp",
         ),
+        (
+            opts.blocklist_url.is_some(),
+            cfg!(feature = "blocklist"),
+            "blocklist_url",
+            "blocklist",
+        ),
+        (
+            opts.allowlist_url.is_some(),
+            cfg!(feature = "blocklist"),
+            "allowlist_url",
+            "blocklist",
+        ),
     ];
     match asked.iter().find(|(asked, built, ..)| *asked && !built) {
         Some((_, _, option, feature)) => not_built(option, feature),

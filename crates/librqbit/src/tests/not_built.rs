@@ -1,6 +1,6 @@
 // Added by JaminB, 2026: an option whose feature is not in the build is refused, never passed over.
 
-#[cfg(not(all(feature = "utp", feature = "upnp")))]
+#[cfg(not(all(feature = "utp", feature = "upnp", feature = "blocklist")))]
 async fn refused(o: crate::SessionOptions, option: &str, feature: &str) {
     let dir = tempfile::TempDir::with_prefix("not_built").unwrap();
     let o = crate::SessionOptions {
@@ -44,6 +44,26 @@ async fn upnp_is_refused() {
         ..Default::default()
     };
     refused(o, "enable_upnp_port_forwarding", "upnp").await;
+}
+
+/// A list that would work, so that only the feature can be the reason.
+#[cfg(not(feature = "blocklist"))]
+#[tokio::test]
+async fn a_blocklist_and_an_allowlist_are_refused() {
+    let dir = tempfile::TempDir::with_prefix("not_built").unwrap();
+    let list = dir.path().join("list");
+    std::fs::write(&list, "a:1.2.3.4-1.2.3.5").unwrap();
+    let url = url::Url::from_file_path(&list).unwrap().to_string();
+    let o = crate::SessionOptions {
+        blocklist_url: Some(url.clone()),
+        ..Default::default()
+    };
+    refused(o, "blocklist_url", "blocklist").await;
+    let o = crate::SessionOptions {
+        allowlist_url: Some(url),
+        ..Default::default()
+    };
+    refused(o, "allowlist_url", "blocklist").await;
 }
 
 #[cfg(not(feature = "file-regex"))]

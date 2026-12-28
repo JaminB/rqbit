@@ -18,12 +18,14 @@ default = [
     "file-regex",
     "utp",
     "upnp",
+    "blocklist",
 ]
 
 # Added by JaminB, 2026. An option whose feature is off is refused with an error, never passed over.
 file-regex = ["dep:regex"]
 utp = ["dep:librqbit-utp"]
 upnp = ["dep:librqbit-upnp"]
+blocklist = ["dep:intervaltree", "dep:async-compression"]
 
 tokio-console = ["console-subscriber", "tokio/tracing"]
 http-api = ["dep:regex", "axum", "tower-http"]
@@ -113,8 +115,8 @@ async-backtrace = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 walkdir.workspace = true
 arc-swap.workspace = true
-intervaltree.workspace = true
-async-compression = { workspace = true, features = ["tokio", "gzip"] }
+intervaltree = { workspace = true, optional = true }
+async-compression = { workspace = true, features = ["tokio", "gzip"], optional = true }
 librqbit-utp = { workspace = true, features = ["export-metrics"], optional = true }
 axum-extra = { workspace = true, features = ["query"] }
 librqbit-dualstack-sockets = { workspace = true, features = ["axum"] }
