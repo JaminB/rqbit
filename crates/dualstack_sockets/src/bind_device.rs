@@ -1,43 +1,25 @@
-// Modified by JaminB, 2026: carries the way out.
+// Modified by JaminB, 2026: carries the way out, and works on Windows.
 
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::{Error, Tie, Tied, WayOut};
-use std::{ffi::CString, num::NonZeroU32, str::FromStr};
+use crate::{Tie, WayOut, adapter};
+use std::str::FromStr;
 
 /// What a socket is made with: upstream's device by name, and the way out.
 #[derive(Debug, Clone)]
 pub struct BindDevice {
-    named: Option<Named>,
+    named: Option<String>,
     way: WayOut,
 }
 
-#[derive(Debug, Clone)]
-struct Named {
-    #[allow(unused)]
-    index: NonZeroU32,
-    #[allow(unused)]
-    name: CString,
-}
-
 impl BindDevice {
-    #[cfg(not(windows))]
     pub fn new_from_name(name: &str) -> crate::Result<Self> {
-        let name = CString::new(name).map_err(|_| Error::BindDeviceInvalid)?;
-
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        let index = NonZeroU32::new(index)
-            .ok_or_else(|| Error::BindDeviceInvalidError(std::io::Error::last_os_error()))?;
+        adapter::index_of(name).map_err(crate::Error::BindDeviceInvalidError)?;
         Ok(Self {
-            named: Some(Named { index, name }),
+            named: Some(name.to_owned()),
             way: WayOut::open(Tie::None),
         })
-    }
-
-    #[cfg(windows)]
-    pub fn new_from_name(name: &str) -> crate::Result<Self> {
-        Err(Error::BindDeviceNotSupported)
     }
 
     /// By upstream's name, not by a way out that its holder can shut.
@@ -50,61 +32,15 @@ impl BindDevice {
     }
 
     pub(crate) fn is_on(&self, nic: &network_interface::NetworkInterface) -> bool {
-        match (&self.named, self.way.tie()) {
-            (Some(named), _) => named.index.get() == nic.index,
-            (None, Tie::Device { name, .. }) => name == nic.name,
-            (None, _) => true,
-        }
+        self.named.as_ref().is_none_or(|name| *name == nic.name)
     }
 
-    /// Ties the socket as the way out says now. If that cannot be done the socket is mute. So it is on macOS too: an
-    /// option for one family would leave the other free to go by any adapter.
-    pub(crate) fn tie(&self, sref: &socket2::Socket, is_v6: bool) -> crate::Result<Tied> {
-        let mut tie = self.way.tie();
-        self.bind_sref(sref, is_v6)?;
-        if let Tie::Device { name, .. } = &tie
-            && let Err(e) = if cfg!(target_os = "macos") {
-                Err(Error::BindDeviceNotSupported)
-            } else {
-                Self::new_from_name(name).and_then(|device| device.bind_sref(sref, is_v6))
-            }
-        {
-            tracing::debug!("a socket could not be tied: {e:#}");
-            tie = Tie::Pending;
+    /// To upstream's device, if it is one: any address of it, and either family.
+    pub(crate) fn tie_named(&self, sock: &socket2::Socket, is_v6: bool) -> crate::Result<()> {
+        if let Some(name) = &self.named {
+            adapter::tie_to(sock, name, is_v6)?;
         }
-        Ok(self.way.tied_as(tie))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn bind_sref(&self, sref: &socket2::Socket, is_v6: bool) -> crate::Result<()> {
-        let Some(named) = &self.named else {
-            return Ok(());
-        };
-        if is_v6 {
-            sref.bind_device_by_index_v6(Some(named.index))
-                .map_err(Error::BindDeviceSetDeviceError)
-        } else {
-            sref.bind_device_by_index_v4(Some(named.index))
-                .map_err(Error::BindDeviceSetDeviceError)
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", windows)))]
-    fn bind_sref(&self, sref: &socket2::Socket, _is_v6: bool) -> crate::Result<()> {
-        let Some(named) = &self.named else {
-            return Ok(());
-        };
-        let name = named.name.as_bytes_with_nul();
-        sref.bind_device(Some(name))
-            .map_err(Error::BindDeviceSetDeviceError)
-    }
-
-    #[cfg(windows)]
-    fn bind_sref(&self, _sref: &socket2::Socket, _is_v6: bool) -> crate::Result<()> {
-        match self.named {
-            Some(_) => Err(Error::BindDeviceNotSupported),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 

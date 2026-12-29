@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: Shut.
+// Modified by JaminB, 2026: Shut, NoV6 and Aside.
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -44,10 +44,6 @@ pub enum Error {
     SendMulticastMsgProtocolMismatch,
     #[error("error sending: {0:#}")]
     Send(std::io::Error),
-    #[error("binding to device is not supported on your OS")]
-    BindDeviceNotSupported,
-    #[error("invalid bind device")]
-    BindDeviceInvalid,
     #[error("invalid bind device: {0:#}")]
     BindDeviceInvalidError(std::io::Error),
     #[error("error setting bind device: {0:#}")]
@@ -56,6 +52,21 @@ pub enum Error {
     Connect(std::io::Error),
     #[error("there is no way out now")]
     Shut,
+    #[error("held to an adapter, only IPv4 goes out")]
+    NoV6,
+    #[error("the connection has another address than the adapter it was held to")]
+    Aside,
+}
+
+impl Error {
+    /// The adapter is not there, or not with this address.
+    pub(crate) fn is_of_adapter(&self) -> bool {
+        match self {
+            Error::BindDeviceInvalidError(_) | Error::BindDeviceSetDeviceError(_) => true,
+            Error::Bind(e) => e.kind() == std::io::ErrorKind::AddrNotAvailable,
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

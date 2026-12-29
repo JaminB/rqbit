@@ -13,9 +13,12 @@ use std::{
 
 use tokio::sync::watch;
 
-use crate::{Error, Result};
+use crate::{Error, Result, adapter::Adapter};
 
 /// What a socket is held to.
+///
+/// Held to an adapter, it is an IPv4 socket bound to `v4`, whatever address was asked for, and tied to the adapter by the
+/// system's option. Neither is enough alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tie {
     /// Any adapter.
@@ -27,6 +30,7 @@ pub enum Tie {
     Device {
         name: String,
         v4: Ipv4Addr,
+        /// Not read yet: IPv6 destinations are refused.
         v6: Option<Ipv6Addr>,
         /// Counts the adapter's appearances: a socket from before it was gone is under another tie.
         seen: u64,
@@ -38,6 +42,7 @@ pub(crate) struct State {
     number: u64,
     open: bool,
     tie: Tie,
+    aside: u64,
 }
 
 impl State {
@@ -65,6 +70,7 @@ impl WayOut {
             number: 0,
             open,
             tie,
+            aside: 0,
         };
         Self(Arc::new(watch::Sender::new(state)))
     }
@@ -107,6 +113,20 @@ impl WayOut {
         self.0.borrow().tie.clone()
     }
 
+    /// How many connections had another address than that of the adapter they were held to: another program turned them
+    /// round. Each was closed at once.
+    pub fn aside(&self) -> u64 {
+        self.0.borrow().aside
+    }
+
+    pub(crate) fn count_aside(&self) {
+        self.0.send_if_modified(|s| {
+            s.aside += 1;
+            // Nobody who waits for a change is woken.
+            false
+        });
+    }
+
     /// Returns at once when the number is no longer `n`: take `n` before the first step, and no change is missed.
     pub async fn changed_since(&self, n: u64) -> u64 {
         self.wait(|s| s.number != n).await
@@ -137,6 +157,7 @@ impl WayOut {
         Tied {
             way: self.clone(),
             tie: None,
+            adapter: None,
         }
     }
 
@@ -145,6 +166,7 @@ impl WayOut {
         Tied {
             way: self.clone(),
             tie: Some(tie),
+            adapter: None,
         }
     }
 }
@@ -154,6 +176,8 @@ impl WayOut {
 pub struct Tied {
     way: WayOut,
     tie: Option<Tie>,
+    /// Of a socket under a `Tie::Device`.
+    pub(crate) adapter: Option<Arc<Adapter>>,
 }
 
 /// Always open.
@@ -165,7 +189,9 @@ impl Default for Tied {
 
 impl Tied {
     fn fits(&self, s: &State) -> bool {
-        s.is_open() && self.tie.as_ref().is_none_or(|t| *t == s.tie)
+        s.is_open()
+            && self.tie.as_ref().is_none_or(|t| *t == s.tie)
+            && !self.adapter.as_ref().is_some_and(|a| a.is_gone())
     }
 
     /// While the answer is held, nobody can shut the way: hold it over one system call, never over an `await`.
@@ -188,13 +214,17 @@ impl Tied {
         }
     }
 
-    pub(crate) fn is_mute(&self) -> bool {
-        self.tie == Some(Tie::Pending)
-    }
-
     /// The number, or that it is shut.
     pub fn now(&self) -> Result<u64> {
         Ok(self.hold()?.number)
+    }
+
+    /// Before the socket's `bind`, if the tie is an adapter.
+    pub(crate) fn hold_to_adapter(&mut self, sock: &socket2::Socket, is_v6: bool) -> Result<()> {
+        if let Some(Tie::Device { name, .. }) = &self.tie {
+            self.adapter = Some(Arc::new(Adapter::holding(sock, name, is_v6)?));
+        }
+        Ok(())
     }
 
     pub fn number(&self) -> u64 {

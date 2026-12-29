@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: joins its groups only while there is a way out.
+// Modified by JaminB, 2026: joins its groups only while there is a way out, and none under a tie.
 
 #[cfg(test)]
 mod tests;
@@ -16,7 +16,7 @@ use tokio::sync::OnceCell;
 use tracing::{debug, trace};
 
 use crate::{
-    BindDevice, BindOpts, Error, Tied, UdpSocket,
+    BindDevice, BindOpts, Error, Tie, Tied, UdpSocket, WayOut,
     addr::{Ipv6AddrExt, WithScopeId},
 };
 
@@ -41,6 +41,13 @@ impl MulticastUdpSocket {
         ipv6_link_local_addr: Option<SocketAddrV6>,
         bind_device: Option<&BindDevice>,
     ) -> crate::Result<Self> {
+        // A search in the group would tell the far side of a VPN what is looked for, and a socket bound to the adapter's
+        // address hears no group on most systems. So this one is mute for good.
+        let mute = WayOut::shut(Tie::Pending).into();
+        let bind_device = match bind_device {
+            Some(bd) if bd.way().tie() != Tie::None => Some(&mute),
+            bd => bd,
+        };
         if let Some(ll) = ipv6_link_local_addr
             && !ll.ip().is_link_local_mcast()
         {
@@ -72,9 +79,15 @@ impl MulticastUdpSocket {
             joined: OnceCell::new(),
         };
         // The system tells the router of a join: while shut it waits for the opening, in `recv_from`.
-        if sock.tied().now().is_ok() {
-            sock.bind_multicast().await?;
-            let _ = sock.joined.set(());
+        if let Ok(n) = sock.tied().now() {
+            match sock.bind_multicast(n, true).await {
+                Ok(()) => {
+                    let _ = sock.joined.set(());
+                }
+                // Shut since: so in `recv_from`.
+                Err(Error::Shut) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(sock)
     }
@@ -102,7 +115,7 @@ impl MulticastUdpSocket {
         while !self.joined.initialized() {
             let tied = self.tied();
             let n = tied.ready().await;
-            match self.bind_multicast().await {
+            match self.bind_multicast(n, false).await {
                 Ok(()) => {
                     let _ = self.joined.set(());
                 }
@@ -137,15 +150,39 @@ impl MulticastUdpSocket {
         .await
     }
 
-    async fn bind_multicast(&self) -> crate::Result<()> {
+    /// The joins are made under the way out: once `set_shut` has returned there is none. Unless `loopback_will_do`, a join
+    /// there alone is a failure while there is another adapter: its network is not up yet.
+    async fn bind_multicast(&self, n: u64, loopback_will_do: bool) -> crate::Result<()> {
         #[cfg(test)]
         JOINS.set(JOINS.get() + 1);
+        let is_loopback = |nic: &NetworkInterface| nic.addr.iter().any(|a| a.ip().is_loopback());
+        let joined = {
+            let tied = self.sock.tied();
+            let _held = tied.hold_at(n)?;
+            let elsewhere = self.join(|nic| !is_loopback(nic));
+            let there = self.join(is_loopback);
+            elsewhere || there && (loopback_will_do || self.nics.iter().all(is_loopback))
+        };
+        if !joined {
+            return Err(Error::MulticastJoinFail);
+        }
+
+        self.sock
+            .socket()
+            .writable()
+            .await
+            .map_err(Error::Writeable)?;
+
+        Ok(())
+    }
+
+    fn join(&self, on: impl Fn(&NetworkInterface) -> bool) -> bool {
         let mut joined = false;
         if self.sock.bind_addr().is_ipv4() {
             joined = try_join_v4(&self.sock, *self.ipv4_addr.ip(), Ipv4Addr::UNSPECIFIED);
         }
 
-        for nic in self.nics.iter() {
+        for nic in self.nics.iter().filter(|nic| on(nic)) {
             let mut has_link_local = false;
             let mut has_site_local = false;
 
@@ -188,17 +225,7 @@ impl MulticastUdpSocket {
             }
         }
 
-        if !joined {
-            return Err(Error::MulticastJoinFail);
-        }
-
-        self.sock
-            .socket()
-            .writable()
-            .await
-            .map_err(Error::Writeable)?;
-
-        Ok(())
+        joined
     }
 
     pub fn find_mcast_opts_for_replying_to(&self, addr: &SocketAddr) -> Option<MulticastOpts> {

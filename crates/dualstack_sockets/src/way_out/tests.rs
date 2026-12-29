@@ -5,11 +5,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use network_interface::NetworkInterface;
 use tokio::time::timeout;
 
 use crate::{
     BindDevice, BindOpts, ConnectOpts, Error, MulticastUdpSocket, PollSendToVectored, Tie,
-    UdpSocket, WayOut, multicast::JOINS, tcp_connect,
+    UdpSocket, WayOut, adapter::LOOKUPS, multicast::JOINS, tcp_connect,
 };
 
 const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -115,45 +116,280 @@ async fn pending_never_sends_even_open() {
     assert_silent(&at).await;
 }
 
-/// The adapter cannot be tied to, so the socket is mute under the very tie it was made with.
+/// Under the very tie it was made with, since it could not be held to it.
 #[tokio::test]
-async fn a_socket_that_could_not_be_tied_is_mute() {
-    let way = WayOut::open(device(1));
-    let (sock, at) = (socket(&way), listener());
-    assert_all_shut(every_send(&sock, at.local_addr().unwrap()).await);
-    assert_silent(&at).await;
+async fn no_adapter_or_no_such_address_is_a_mute_socket() {
+    let Tie::Device { name, v6, seen, .. } = loopback(1) else {
+        unreachable!()
+    };
+    let no_address = Tie::Device {
+        name,
+        v4: Ipv4Addr::new(192, 0, 2, 7),
+        v6,
+        seen,
+    };
+    for tie in [device(1), no_address] {
+        let way = WayOut::open(tie.clone());
+        let (sock, at) = (socket(&way), listener());
+        // Where nobody reaches it from outside.
+        assert!(sock.bind_addr().ip().is_loopback());
+        assert_all_shut(every_send(&sock, at.local_addr().unwrap()).await);
+        assert_silent(&at).await;
 
-    let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
-    let device = way.into();
+        let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
+        // Not `Shut`: who waits for the opening would dial again at once.
+        match connect(&way, tcp.local_addr().unwrap()).await {
+            Err(e) if e.is_of_adapter() => {}
+            r => panic!("{tie:?}: {r:?}"),
+        }
+    }
+}
+
+/// The loopback adapter, which every system has.
+fn loopback(seen: u64) -> Tie {
+    Tie::Device {
+        name: crate::bind_device::tests::find_localhost_name(),
+        v4: Ipv4Addr::LOCALHOST,
+        v6: None,
+        seen,
+    }
+}
+
+async fn connect(way: &WayOut, to: SocketAddr) -> crate::Result<tokio::net::TcpStream> {
+    let device = way.clone().into();
     let opts = ConnectOpts {
         bind_device: Some(&device),
         ..Default::default()
     };
-    // Not `Shut`: who waits for the opening would dial again at once.
-    let r = tcp_connect(tcp.local_addr().unwrap(), opts).await;
-    assert!(matches!(r, Err(Error::BindDeviceInvalid)), "{r:?}");
+    tcp_connect(to, opts).await
 }
 
-/// Applied in full or not at all.
+/// Whatever address was asked for. On Windows no connect and no send succeeds with the number in the wrong byte order.
 #[tokio::test]
-async fn an_adapter_is_tied_to_on_linux_only() {
+async fn a_tied_socket_reaches_its_own_adapter_by_its_address() {
+    let way = WayOut::open(loopback(1));
+    let device = way.clone().into();
+    let opts = BindOpts {
+        device: Some(&device),
+        ..Default::default()
+    };
+    let sock = UdpSocket::bind_udp("[::]:0".parse().unwrap(), opts).unwrap();
+    assert_eq!(sock.bind_addr().ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(sock.bind_addr().port(), 0);
+    let at = listener();
+    for sent in every_send(&sock, at.local_addr().unwrap()).await {
+        assert_eq!(sent.unwrap(), 2);
+    }
+    assert_hears(&at, 3).await;
+
+    let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    for to in ["127.0.0.1", "::ffff:127.0.0.1"] {
+        let to = SocketAddr::new(to.parse().unwrap(), port);
+        let stream = connect(&way, to).await.unwrap();
+        assert_eq!(stream.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    }
+    assert_eq!(way.aside(), 0);
+}
+
+#[tokio::test]
+async fn an_ipv6_destination_under_a_tie_is_refused() {
+    let way = WayOut::open(loopback(1));
+    let to = "[::1]:9".parse().unwrap();
+    assert!(matches!(connect(&way, to).await, Err(Error::NoV6)));
+    for sent in every_send(&socket(&way), to).await {
+        let e = sent.expect_err("sent");
+        let e = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+        assert!(matches!(e, Some(Error::NoV6)), "{e:?}");
+    }
+}
+
+/// By the option alone, without an address. On Linux the system names the adapter; its choice of an address says nothing
+/// there. Connecting a UDP socket sends nothing: the system only says by which address
+/// it would. (192.0.2.1 is an address for documentation.)
+#[tokio::test]
+async fn the_option_alone_keeps_a_socket_off_another_adapter() {
     let name = crate::bind_device::tests::find_localhost_name();
-    let way = WayOut::open(Tie::Device {
-        name,
-        v4: Ipv4Addr::LOCALHOST,
-        v6: None,
-        seen: 1,
-    });
-    let (sock, at) = (socket(&way), listener());
-    let sent = every_send(&sock, at.local_addr().unwrap()).await;
-    if cfg!(any(windows, target_os = "macos")) {
-        assert_all_shut(sent);
-        assert_silent(&at).await;
-    } else {
-        for sent in sent {
-            assert_eq!(sent.unwrap(), 2);
+    let local = |to: &str, is_v6: bool, tied: bool| {
+        let domain = if is_v6 {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, None).unwrap();
+        if is_v6 {
+            sock.set_only_v6(false).unwrap();
         }
-        assert_hears(&at, 3).await;
+        if tied {
+            crate::adapter::tie_to(&sock, &name, is_v6).unwrap();
+            #[cfg(target_os = "linux")]
+            assert_eq!(sock.device().unwrap().unwrap(), name.as_bytes());
+        }
+        let to: SocketAddr = to.parse().unwrap();
+        sock.connect(&to.into())?;
+        sock.local_addr().map(|a| a.as_socket().unwrap().ip())
+    };
+    // The second one as the engine's sockets for both families.
+    for (to, is_v6) in [("192.0.2.1:9", false), ("[::ffff:192.0.2.1]:9", true)] {
+        let ordinary = local(to, is_v6, false).unwrap();
+        if let Ok(tied) = local(to, is_v6, true)
+            && !cfg!(target_os = "linux")
+        {
+            assert_ne!(tied, ordinary, "{to}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_number_is_looked_up_each_time() {
+    let way = WayOut::open(loopback(1));
+    let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
+    LOOKUPS.set(0);
+    for n in 0..3 {
+        assert_eq!(LOOKUPS.get(), 2 * n);
+        let _udp = socket(&way);
+        connect(&way, tcp.local_addr().unwrap()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_socket_from_before_the_adapter_went_is_mute() {
+    let way = WayOut::open(loopback(1));
+    let (sock, at) = (socket(&way), listener());
+    let to = at.local_addr().unwrap();
+    // Gone and back, with the same name, number and address.
+    way.set_shut_as(loopback(2));
+    way.set_open(loopback(2));
+    assert_all_shut(every_send(&sock, to).await);
+    assert_silent(&at).await;
+    assert_eq!(socket(&way).send_to(b"ab", to).await.unwrap(), 2);
+}
+
+/// Before anybody has shut the way.
+#[tokio::test]
+async fn an_error_mutes_a_socket_only_if_its_adapter_is_gone() {
+    let way = WayOut::open(loopback(1));
+    let (mut sock, at) = (socket(&way), listener());
+    let to = at.local_addr().unwrap();
+    let too_long = vec![0; 70_000];
+    // Of this datagram, not of the adapter.
+    sock.send_to(&too_long, to).await.unwrap_err();
+    assert_eq!(sock.send_to(b"ab", to).await.unwrap(), 2);
+    assert_hears(&at, 1).await;
+
+    // Its number is another one now.
+    let adapter = sock.tied.as_mut().unwrap().adapter.as_mut().unwrap();
+    let adapter = std::sync::Arc::get_mut(adapter).unwrap();
+    adapter.index = adapter.index.checked_add(9999).unwrap();
+    sock.send_to(&too_long, to).await.unwrap_err();
+    assert_all_shut(every_send(&sock, to).await);
+    assert_silent(&at).await;
+}
+
+/// Else the DHT would end with it, and the loop of the UDP trackers would go round without a pause. The error is that of a
+/// closed port, which a connected socket is told. (Windows gives that one for a single datagram, and goes on.)
+#[cfg(unix)]
+#[tokio::test]
+async fn a_receive_error_waits_for_a_change() {
+    let way = WayOut::open(loopback(1));
+    let sock = std::sync::Arc::new(socket(&way));
+    let closed = listener().local_addr().unwrap();
+    sock.socket().connect(closed).await.unwrap();
+    let error = async || {
+        sock.socket().send(b"a").await.unwrap();
+        tokio::time::sleep(SILENT).await;
+    };
+    let receive = tokio::spawn({
+        let sock = sock.clone();
+        async move { sock.recv_from(&mut [0; 9]).await.map(|r| r.0) }
+    });
+    tokio::time::sleep(SILENT).await;
+    error().await;
+    // The second one stays where it is: nobody receives.
+    error().await;
+    assert!(sock.socket().take_error().unwrap().is_some());
+    way.set_open(loopback(1));
+    tokio::time::sleep(SILENT).await;
+    error().await;
+    assert!(sock.socket().take_error().unwrap().is_none());
+    assert!(!receive.is_finished());
+    receive.abort();
+}
+
+/// The error stays, as that of an adapter that is gone does.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_receive_error_does_not_end_the_caller() {
+    let sock = socket(&WayOut::open(loopback(1)));
+    let sref = socket2::SockRef::from(sock.socket());
+    sref.shutdown(std::net::Shutdown::Read).unwrap();
+    sock.socket().try_recv_from(&mut [0; 9]).unwrap_err();
+    let received = timeout(SILENT, sock.recv_from(&mut [0; 9])).await;
+    assert!(received.is_err(), "{received:?}");
+}
+
+/// Only another program could bring it about, so the address is made up.
+#[test]
+fn a_local_address_that_is_not_the_adapters_is_aside() {
+    let way = WayOut::open(loopback(1));
+    let n = way.number();
+    let check = |ip: &str| {
+        let local = SocketAddr::new(ip.parse().unwrap(), 1);
+        crate::connect::refuse_aside(&way, Ipv4Addr::LOCALHOST, local)
+    };
+    check("127.0.0.1").unwrap();
+    assert_eq!(way.aside(), 0);
+    assert!(matches!(check("192.0.2.1"), Err(Error::Aside)));
+    assert!(matches!(check("::1"), Err(Error::Aside)));
+    assert_eq!((way.aside(), way.number()), (2, n));
+}
+
+/// Neither joined nor sent to, also once the way is open.
+#[tokio::test]
+async fn no_group_under_a_tie() {
+    for tie in [loopback(1), Tie::Pending] {
+        let way = WayOut::shut(tie);
+        JOINS.set(0);
+        let sock = MulticastUdpSocket::new(
+            "[::]:1908".parse().unwrap(),
+            "239.255.255.250:1908".parse().unwrap(),
+            "[ff05::c]:1908".parse().unwrap(),
+            None,
+            Some(&way.clone().into()),
+        )
+        .await
+        .unwrap();
+        way.set_open(loopback(1));
+        let _ = timeout(SILENT, sock.recv_from(&mut [0; 9])).await;
+        assert_eq!(JOINS.get(), 0);
+        let at = listener();
+        assert_shut(sock.send_to(b"ab", at.local_addr().unwrap()).await);
+    }
+}
+
+/// The system would go on sending it for minutes after the connection's end.
+#[tokio::test]
+async fn what_is_not_sent_yet_is_thrown_away_after_a_change() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for change in [false, true] {
+        let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
+        let way = WayOut::open(Tie::None);
+        let stream = connect(&way, tcp.local_addr().unwrap()).await.unwrap();
+        let (read, mut write) = crate::split_tcp(stream, &way.any(), way.number());
+        let (mut far, _) = tcp.accept().await.unwrap();
+        // Until nothing more fits, as the other side does not read.
+        let mut written = 0;
+        while let Ok(n) = timeout(SILENT, write.write(&[7; 65536])).await {
+            written += n.unwrap();
+        }
+        if change {
+            way.set_shut();
+        }
+        drop((read, write));
+        let mut got = vec![];
+        let end = far.read_to_end(&mut got).await;
+        let all = end.is_ok() && got.len() == written;
+        assert_eq!(all, !change, "{} of {written}, {end:?}", got.len());
     }
 }
 
@@ -268,7 +504,19 @@ async fn a_join_that_failed_is_tried_again() {
     )
     .await
     .unwrap();
-    let mut nics = vec![];
+    // The loopback adapter is up, and another one is not.
+    let mut nics = sock.nics().to_vec();
+    nics.retain(|nic| nic.addr.iter().any(|a| a.ip().is_loopback()));
+    assert!(!nics.is_empty());
+    nics.push(NetworkInterface::new_afinet(
+        "not up",
+        Ipv4Addr::new(10, 255, 255, 1),
+        None,
+        None,
+        99_999,
+        false,
+    ));
+    JOINS.set(0);
     sock.swap_nics(&mut nics);
     way.set_open(Tie::None);
     let mut buf = [0; 9];

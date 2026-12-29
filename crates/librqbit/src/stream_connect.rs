@@ -1,9 +1,9 @@
-// Modified by JaminB, 2026: the local peer, uTP as a feature, and no dial while the way out is shut.
+// Modified by JaminB, 2026: the local peer, uTP as a feature, no dial while the way out is shut, and connections end with it.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
-use librqbit_dualstack_sockets::{BindDevice, ConnectOpts, Tied};
+use librqbit_dualstack_sockets::{BindDevice, ConnectOpts, Tied, split_tcp};
 use serde::Serialize;
 use tracing::debug;
 
@@ -11,7 +11,6 @@ use crate::{
     Error, PeerConnectionOptions, Result,
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite},
     utp::UtpSocketUdp,
-    vectored_traits::AsyncReadVectoredIntoCompat,
 };
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -110,13 +109,7 @@ impl SocksProxyConfig {
         })
     }
 
-    async fn connect(
-        &self,
-        addr: SocketAddr,
-    ) -> tokio_socks::Result<(
-        impl tokio::io::AsyncRead + Unpin + 'static,
-        impl tokio::io::AsyncWrite + Unpin + 'static,
-    )> {
+    async fn connect(&self, addr: SocketAddr) -> tokio_socks::Result<tokio::net::TcpStream> {
         let proxy_addr = (self.host.as_str(), self.port);
 
         let stream = if let Some((username, password)) = self.username_password.as_ref() {
@@ -131,7 +124,7 @@ impl SocksProxyConfig {
             tokio_socks::tcp::Socks5Stream::connect(proxy_addr, addr).await?
         };
 
-        Ok(tokio::io::split(stream))
+        Ok(stream.into_inner())
     }
 }
 
@@ -243,6 +236,10 @@ impl StreamConnector {
         &self.stats
     }
 
+    pub fn way(&self) -> &Tied {
+        &self.way
+    }
+
     /// Returns at once when there is a way out.
     pub async fn ready(&self) {
         self.way.ready().await;
@@ -255,14 +252,21 @@ impl StreamConnector {
         addr: SocketAddr,
     ) -> Result<(u64, ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
         let n = self.way.now().map_err(|_| Error::Shut)?;
-        let dial = self.way.race(n, self.connect_while_open(addr));
+        let dial = self.way.race(n, self.connect_while_open(addr, n));
         let (kind, read, write) = dial.await.map_err(|_| Error::Shut)??;
         Ok((n, kind, read, write))
+    }
+
+    /// `talk` over a connection made under the number `n`, or `Error::Shut` at the next change. The caller drops the
+    /// connection then.
+    pub async fn while_at<T>(&self, n: u64, talk: impl Future<Output = Result<T>>) -> Result<T> {
+        self.way.race(n, talk).await.map_err(|_| Error::Shut)?
     }
 
     async fn connect_while_open(
         &self,
         addr: SocketAddr,
+        n: u64,
     ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
         if addr.port() == 0 {
             return Err(Error::Anyhow(anyhow::anyhow!(
@@ -279,15 +283,12 @@ impl StreamConnector {
         }
 
         if let Some(proxy) = self.proxy_config.as_ref() {
-            let (r, w) = self
+            let stream = self
                 .with_stat(ConnectionKind::Socks, addr.is_ipv6(), proxy.connect(addr))
                 .await?;
             debug!(?addr, "connected through SOCKS5");
-            return Ok((
-                ConnectionKind::Socks,
-                Box::new(r.into_vectored_compat()),
-                Box::new(w),
-            ));
+            let (r, w) = split_tcp(stream, &self.way, n);
+            return Ok((ConnectionKind::Socks, Box::new(r), Box::new(w)));
         }
 
         // Try to connect over TCP first. If in 1 second we haven't connected, try uTP also (if configured).
@@ -347,7 +348,7 @@ impl StreamConnector {
                 tcp_res = &mut tcp_connect, if tcp_err.is_none() => {
                     match tcp_res {
                         Ok(Some(stream)) => {
-                            let (r, w) = stream.into_split();
+                            let (r, w) = split_tcp(stream, &self.way, n);
                             return Ok((ConnectionKind::Tcp, Box::new(r), Box::new(w)));
                         },
                         Ok(None) => {

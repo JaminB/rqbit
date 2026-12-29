@@ -73,6 +73,7 @@ async fn asked(at: &UdpSocket, wait: Duration, which: fn(&str) -> bool) -> bool 
 
 #[tokio::test]
 async fn shut_for_25_hours_then_opened() {
+    LOOKUPS.set(0);
     let (log, writer) = {
         let log = Log::default();
         (log.clone(), log)

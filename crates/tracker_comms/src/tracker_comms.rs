@@ -89,20 +89,43 @@ impl TorrentStatsProvider for () {
 
 type Sender = tokio::sync::mpsc::Sender<SocketAddr>;
 
-/// When a tracker last answered, kept over the openings of the way out: each of them begins with an announce, and
-/// trackers ban who announces too often.
-#[derive(Default)]
-struct LastAnswer(Mutex<Option<Instant>>);
+const MINUTE: Duration = Duration::from_secs(60);
 
-impl LastAnswer {
-    fn is_now(&self) {
-        *self.0.lock() = Some(Instant::now());
+/// What a tracker was told and answered last, kept over the openings of the way out: each of them begins with an
+/// announce, and trackers ban who announces too often.
+#[derive(Default)]
+struct LastAnnounce(Mutex<LastAnnounceLocked>);
+
+#[derive(Default)]
+struct LastAnnounceLocked {
+    /// The start of the minute.
+    at: Option<Instant>,
+    /// The one announce of this minute has no answer yet.
+    may_repeat: bool,
+}
+
+impl LastAnnounce {
+    fn goes_out(&self) {
+        let mut g = self.0.lock();
+        g.may_repeat = g.at.is_none_or(|at| at.elapsed() >= MINUTE);
+        if g.may_repeat {
+            g.at = Some(Instant::now());
+        }
     }
 
-    /// Returns at once if there was none for a minute.
+    fn is_answered(&self) {
+        *self.0.lock() = LastAnnounceLocked {
+            at: Some(Instant::now()),
+            may_repeat: false,
+        };
+    }
+
+    /// Returns at once if there was none for a minute, or one that may be repeated.
     async fn wait(&self) {
-        const MINUTE: Duration = Duration::from_secs(60);
-        let last = *self.0.lock();
+        let last = {
+            let g = self.0.lock();
+            g.at.filter(|_| !g.may_repeat)
+        };
         if let Some(at) = last
             && at.elapsed() < MINUTE
         {
@@ -287,13 +310,13 @@ impl TrackerComms {
 
     async fn task_single_tracker_monitor_http(&self, tracker_url: Url) -> anyhow::Result<()> {
         // Begun anew at each opening, so the tracker is told of an address that may be new.
-        let last = LastAnswer::default();
+        let last = LastAnnounce::default();
         self.http_way
             .while_open(|| self.monitor_http(&tracker_url, &last))
             .await
     }
 
-    async fn monitor_http(&self, tracker_url: &Url, last: &LastAnswer) -> anyhow::Result<()> {
+    async fn monitor_http(&self, tracker_url: &Url, last: &LastAnnounce) -> anyhow::Result<()> {
         last.wait().await;
         trace!(url=%tracker_url, "starting monitor");
         let mut event = Some(tracker_comms_http::TrackerRequestEvent::Started);
@@ -323,7 +346,7 @@ impl TrackerComms {
         &self,
         tracker_url: &Url,
         event: Option<tracker_comms_http::TrackerRequestEvent>,
-        last: &LastAnswer,
+        last: &LastAnnounce,
     ) -> anyhow::Result<Duration> {
         let stats = self.stats.get();
         let request = tracker_comms_http::TrackerRequest {
@@ -350,13 +373,14 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
+        last.goes_out();
         let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
         if !response.status().is_success() {
-            last.is_now();
+            last.is_answered();
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
         let bytes = response.bytes().await?;
-        last.is_now();
+        last.is_answered();
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
@@ -385,7 +409,7 @@ impl TrackerComms {
         url: Url,
         client: UdpTrackerClient,
     ) -> anyhow::Result<()> {
-        let last = LastAnswer::default();
+        let last = LastAnnounce::default();
         client
             .way()
             .while_open(|| self.monitor_udp(&url, &client, &last))
@@ -396,7 +420,7 @@ impl TrackerComms {
         &self,
         url: &Url,
         client: &UdpTrackerClient,
-        last: &LastAnswer,
+        last: &LastAnnounce,
     ) -> anyhow::Result<()> {
         if url.scheme() != "udp" {
             bail!("expected UDP scheme in {}", url);
@@ -433,6 +457,7 @@ impl TrackerComms {
             .context("this shouldn't happen: failed resolving tracker addrs")?;
 
             prev_addrs = Some(addrs);
+            last.goes_out();
 
             match addrs {
                 UdpTrackerResolveResult::One(addr) => {
@@ -469,7 +494,7 @@ impl TrackerComms {
         &self,
         addr: SocketAddr,
         client: &UdpTrackerClient,
-        last: &LastAnswer,
+        last: &LastAnnounce,
     ) -> anyhow::Result<Duration> {
         use tracker_comms_udp::*;
 
@@ -498,7 +523,7 @@ impl TrackerComms {
 
         match client.announce(addr, request).await {
             Ok(response) => {
-                last.is_now();
+                last.is_answered();
                 trace!(len = response.addrs.len(), "received announce response");
                 for addr in response.addrs {
                     self.tx.send(addr).await.context("rx closed")?;
@@ -511,7 +536,7 @@ impl TrackerComms {
                 debug!(?addr, "error reading announce response: {e:#}");
                 // "No" is an answer too; that nothing went out or came back is none.
                 if !e.is::<std::io::Error>() && !e.is::<tokio::time::error::Elapsed>() {
-                    last.is_now();
+                    last.is_answered();
                 }
                 Err(e)
             }

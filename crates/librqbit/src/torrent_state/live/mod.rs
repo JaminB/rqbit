@@ -1530,6 +1530,17 @@ impl PeerHandler {
             }
         };
 
+        // Not its fault: again at the opening, which the dial waits for.
+        if matches!(_error, Error::Shut)
+            && !self.incoming
+            && !self.state.is_finished_and_no_active_streams()
+        {
+            pe.value_mut().set_state(PeerState::Queued, peers);
+            // Prevent deadlocks.
+            drop(pe);
+            return self.state.queue_peer(handle);
+        }
+
         self.counters.errors.fetch_add(1, Ordering::Relaxed);
 
         if self.state.is_finished_and_no_active_streams() {

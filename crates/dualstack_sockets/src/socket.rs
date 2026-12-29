@@ -1,15 +1,17 @@
-// Modified by JaminB, 2026: each socket remembers its tie, and sends nothing while the way out is shut.
+// Modified by JaminB, 2026: each socket is held to its tie and remembers it, and sends nothing while the way out is shut.
 
 use std::{
-    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     task::Poll,
+    time::Duration,
 };
 
 use socket2::{Domain, Socket};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::{
-    Error,
+    Error, Tie,
+    adapter::Adapter,
     addr::{ToV6Mapped, TryToV4},
     bind_device::BindDevice,
     way_out::{State, Tied},
@@ -54,11 +56,20 @@ impl Default for BindOpts<'_> {
     }
 }
 
+/// How long a socket held to an adapter waits after a failed receive, if the way out does not change before.
+const RECEIVE_AGAIN: Duration = Duration::from_secs(5);
+
+// Windows fails `recv_from` with these for a single datagram, and the socket goes on: WSAEMSGSIZE, WSAENETRESET and
+// WSAECONNRESET.
+fn is_datagram_error(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(10040 | 10052 | 10054))
+}
+
 pub struct MaybeDualstackSocket<S> {
     socket: S,
     addr_kind: SocketAddrKind,
     /// None: made without a way out, so nothing is asked.
-    tied: Option<Tied>,
+    pub(crate) tied: Option<Tied>,
 }
 
 impl<S> MaybeDualstackSocket<S> {
@@ -79,6 +90,10 @@ impl<S> MaybeDualstackSocket<S> {
             .transpose()
     }
 
+    fn adapter(&self) -> Option<&Adapter> {
+        self.tied.as_ref()?.adapter.as_deref()
+    }
+
     pub fn bind_addr(&self) -> SocketAddr {
         self.addr_kind.as_socketaddr()
     }
@@ -93,16 +108,63 @@ impl<S> MaybeDualstackSocket<S> {
         )
     }
 
-    pub(crate) fn convert_addr_for_send(&self, addr: SocketAddr) -> SocketAddr {
+    pub(crate) fn convert_addr_for_send(&self, addr: SocketAddr) -> std::io::Result<SocketAddr> {
         if self.is_dualstack() {
-            return SocketAddr::V6(addr.to_ipv6_mapped());
+            return Ok(SocketAddr::V6(addr.to_ipv6_mapped()));
         }
-        addr
+        if self.adapter().is_some() {
+            let addr = addr.try_to_ipv4();
+            if addr.is_ipv6() {
+                return Err(std::io::Error::other(Error::NoV6));
+            }
+            return Ok(addr);
+        }
+        Ok(addr)
+    }
+
+    /// What the system answered to a send.
+    pub(crate) fn sent(&self, r: std::io::Result<usize>) -> std::io::Result<usize> {
+        if let (Err(e), Some(adapter)) = (&r, self.adapter())
+            && e.kind() != std::io::ErrorKind::WouldBlock
+        {
+            adapter.look();
+        }
+        r
     }
 }
 
 impl MaybeDualstackSocket<Socket> {
+    /// Held to an adapter, only the port of `addr` counts. A socket that cannot be held, or not yet, is mute; so that
+    /// nobody reaches it by another adapter either, it is bound to loopback.
     fn bind(addr: SocketAddr, opts: BindOpts, is_udp: bool) -> crate::Result<Self> {
+        let Some(way) = opts.device.map(BindDevice::way) else {
+            return Self::bind_tied(addr, opts, is_udp, None);
+        };
+        let tie = way.tie();
+        let held_at = match &tie {
+            Tie::None => Some(addr),
+            Tie::Pending => None,
+            Tie::Device { v4, .. } => Some((*v4, addr.port()).into()),
+        };
+        if let Some(at) = held_at {
+            let is_device = tie != Tie::None;
+            match Self::bind_tied(at, opts, is_udp, Some(tie)) {
+                Err(e) if is_device && e.is_of_adapter() => {
+                    warn!("a socket could not be held to its adapter, so it sends nothing: {e:#}")
+                }
+                r => return r,
+            }
+        }
+        let loopback = (Ipv4Addr::LOCALHOST, addr.port()).into();
+        Self::bind_tied(loopback, opts, is_udp, Some(Tie::Pending))
+    }
+
+    fn bind_tied(
+        addr: SocketAddr,
+        opts: BindOpts,
+        is_udp: bool,
+        tie: Option<Tie>,
+    ) -> crate::Result<Self> {
         let socket = Socket::new(
             if addr.is_ipv6() {
                 Domain::IPV6
@@ -176,10 +238,14 @@ impl MaybeDualstackSocket<Socket> {
             debug!(reuse_addr=?socket.reuse_address());
         }
 
-        let tied = opts
-            .device
-            .map(|bd| bd.tie(&socket, addr_kind.is_v6()))
-            .transpose()?;
+        let mut tied = None;
+        if let Some(device) = opts.device {
+            device.tie_named(&socket, addr_kind.is_v6())?;
+            tied = tie.map(|tie| device.way().tied_as(tie));
+        }
+        if let Some(tied) = &mut tied {
+            tied.hold_to_adapter(&socket, addr_kind.is_v6())?;
+        }
 
         socket.bind(&addr.into()).map_err(|e| {
             trace!(?addr, "error binding: {e:#}");
@@ -370,12 +436,24 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let (size, addr) = self.socket.recv_from(buf).await?;
+        let (size, addr) = loop {
+            let n = self.tied.as_ref().map_or(0, Tied::number);
+            match (self.socket.recv_from(buf).await, self.adapter(), &self.tied) {
+                // That of an adapter that is off or gone lasts. The caller would end, or go round and round.
+                (Err(e), Some(adapter), Some(tied)) if !is_datagram_error(&e) => {
+                    debug!("error receiving: {e:#}");
+                    adapter.look();
+                    let change = tied.race(n, std::future::pending::<()>());
+                    let _ = tokio::time::timeout(RECEIVE_AGAIN, change).await;
+                }
+                (r, ..) => break r?,
+            }
+        };
         Ok((size, addr.try_to_ipv4()))
     }
 
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
-        let target = self.convert_addr_for_send(target);
+        let target = self.convert_addr_for_send(target)?;
         if self.tied.is_none() {
             return self.socket.send_to(buf, target).await;
         }
@@ -388,7 +466,7 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     self.socket.writable().await?
                 }
-                sent => return sent,
+                sent => return self.sent(sent),
             }
         }
     }
@@ -403,7 +481,9 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
             Ok(open) => open,
             Err(e) => return Poll::Ready(Err(e)),
         };
-        let target = self.convert_addr_for_send(target);
-        self.socket.poll_send_to(cx, buf, target)
+        let target = self.convert_addr_for_send(target)?;
+        self.socket
+            .poll_send_to(cx, buf, target)
+            .map(|r| self.sent(r))
     }
 }

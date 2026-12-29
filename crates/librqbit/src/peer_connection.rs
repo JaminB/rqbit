@@ -155,6 +155,17 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
     pub async fn manage_peer_incoming(
         &self,
         outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
+        incoming: CheckedIncomingConnection,
+        have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
+    ) -> Result<()> {
+        let n = incoming.way;
+        let talk = self.manage_peer_incoming_while_open(outgoing_chan, incoming, have_broadcast);
+        self.connector.while_at(n, talk).await
+    }
+
+    async fn manage_peer_incoming_while_open(
+        &self,
+        outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
         mut incoming: CheckedIncomingConnection,
         have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
     ) -> Result<()> {
@@ -238,9 +249,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let mut now = Instant::now();
-        // `_way`: the number the way out had for the dial, for whoever ends the connection at a change. A peer in this
-        // process has none.
-        let (_way, ckind, mut read, mut write): (
+        // `way`: the number the way out had for the dial. The connection ends at a change. A peer in this process has none.
+        let (way, ckind, mut read, mut write): (
             Option<u64>,
             _,
             BoxAsyncReadVectored,
@@ -272,7 +282,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             },
         };
 
-        async move {
+        let talk = async move {
             self.handler.on_connected(now.elapsed());
 
             let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
@@ -316,8 +326,11 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             })
             .await
         }
-        .instrument(trace_span!("", kind=%ckind))
-        .await
+        .instrument(trace_span!("", kind=%ckind));
+        match way {
+            Some(n) => self.connector.while_at(n, talk).await,
+            None => talk.await,
+        }
     }
 
     async fn manage_peer(&self, args: ManagePeerArgs) -> Result<()> {

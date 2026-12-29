@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: asks again after the way out was shut.
+
 use std::{net::SocketAddr, sync::Arc};
 
 use bencode::from_bytes;
@@ -31,6 +33,33 @@ use crate::{
 };
 
 pub(crate) async fn read_metainfo_from_peer(
+    addr: SocketAddr,
+    peer_id: Id20,
+    info_hash: Id20,
+    peer_connection_options: Option<PeerConnectionOptions>,
+    spawner: BlockingSpawner,
+    connector: Arc<StreamConnector>,
+    client_name_and_version: String,
+) -> anyhow::Result<TorrentAndInfoBytes> {
+    loop {
+        let read = read_metainfo_once(
+            addr,
+            peer_id,
+            info_hash,
+            peer_connection_options,
+            spawner.clone(),
+            connector.clone(),
+            client_name_and_version.clone(),
+        );
+        match read.await {
+            // Nobody may name this peer again.
+            Err(e) if matches!(e.downcast_ref::<crate::Error>(), Some(crate::Error::Shut)) => {}
+            r => return r,
+        }
+    }
+}
+
+async fn read_metainfo_once(
     addr: SocketAddr,
     peer_id: Id20,
     info_hash: Id20,

@@ -15,7 +15,6 @@ pub fn find_localhost_name() -> String {
 
 const TIMEOUT: Duration = Duration::from_secs(1);
 
-#[cfg(not(windows))]
 #[tokio::test]
 async fn test_bind_to_device() {
     let bd_name = find_localhost_name();
