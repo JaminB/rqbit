@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: the resolver.
+
 // TODO: this now stores only the routing table, but we also need AT LEAST the same socket address...
 
 use anyhow::Context;
@@ -5,7 +7,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use librqbit_core::directories::get_configuration_directory;
 use librqbit_core::spawn_utils::spawn_with_cancel;
-use librqbit_dualstack_sockets::BindDevice;
+use librqbit_dualstack_sockets::{BindDevice, Resolver};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{BufReader, BufWriter};
@@ -108,6 +110,7 @@ impl PersistentDht {
         bootstrap_addrs: Option<Vec<String>>,
         cancellation_token: Option<CancellationToken>,
         bind_device: Option<&'a BindDevice>,
+        resolver: Resolver,
     ) -> BoxFuture<'a, anyhow::Result<Dht>> {
         async move {
             let config_filename = match persistence_config.config_filename {
@@ -168,6 +171,7 @@ impl PersistentDht {
                 peer_store,
                 cancellation_token,
                 bind_device,
+                resolver,
                 ..Default::default()
             };
             let dht = DhtState::with_config(dht_config).await?;

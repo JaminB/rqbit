@@ -36,7 +36,7 @@ use librqbit_core::{
     peer_id::generate_azereus_style,
     spawn_utils::{spawn, spawn_with_cancel},
 };
-use librqbit_dualstack_sockets::{BindDevice, Tied, UdpSocket};
+use librqbit_dualstack_sockets::{BindDevice, Resolver, Tied, UdpSocket, lookup_with_port};
 use parking_lot::RwLock;
 
 use serde::Serialize;
@@ -1003,6 +1003,7 @@ impl core::fmt::Debug for ResponseOrError {
 struct DhtWorker {
     socket: UdpSocket,
     dht: Arc<DhtState>,
+    resolver: Resolver,
 }
 
 // Windows fails recv_from on a UDP socket with these for a single datagram, and the socket keeps
@@ -1021,17 +1022,6 @@ fn is_datagram_error(e: &std::io::Error) -> bool {
         )
 }
 
-/// Every name goes through here, so that a test can count them.
-async fn lookup(name: &str) -> std::io::Result<impl Iterator<Item = SocketAddr>> {
-    #[cfg(test)]
-    LOOKUPS.set(LOOKUPS.get() + 1);
-    tokio::net::lookup_host(name).await
-}
-
-// Of one thread, as each of the tests that read it has.
-#[cfg(test)]
-thread_local!(static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
-
 impl DhtWorker {
     fn on_send_error(&self, tid: u16, addr: SocketAddr, err: crate::Error) {
         if let Some((_, OutstandingRequest { done })) =
@@ -1042,10 +1032,9 @@ impl DhtWorker {
     }
 
     async fn bootstrap_hostname(&self, hostname: &str) -> crate::Result<()> {
-        let addrs = lookup(hostname)
+        let addrs = lookup_with_port(&self.resolver, hostname)
             .await
-            .map_err(|err| Error::lookup(hostname, err))?
-            .collect::<Vec<_>>();
+            .map_err(|err| Error::lookup(hostname, err))?;
         let v4 = RecursiveRequest::find_node_for_routing_table(
             self.dht.clone(),
             self.dht.id,
@@ -1365,6 +1354,8 @@ pub struct DhtConfig<'a> {
     pub peer_store: Option<PeerStore>,
     pub cancellation_token: Option<CancellationToken>,
     pub bind_device: Option<&'a BindDevice>,
+    /// For the names of the bootstrap nodes.
+    pub resolver: Resolver,
 }
 
 impl DhtState {
@@ -1423,7 +1414,11 @@ impl DhtState {
                 {
                     let state = state.clone();
                     async move {
-                        let worker = DhtWorker { socket, dht: state };
+                        let worker = DhtWorker {
+                            socket,
+                            dht: state,
+                            resolver: config.resolver,
+                        };
                         worker.start(in_rx, &bootstrap_addrs).await
                     }
                 },

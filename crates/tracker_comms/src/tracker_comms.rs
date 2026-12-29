@@ -30,6 +30,7 @@ use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
+use librqbit_dualstack_sockets::{Resolver, lookup};
 
 pub struct TrackerComms {
     info_hash: Id20,
@@ -154,18 +155,8 @@ enum UdpTrackerResolveResult {
     Two(SocketAddrV4, SocketAddrV6),
 }
 
-/// Every name goes through here, so that a test can count them.
-async fn lookup(name: (&str, u16)) -> std::io::Result<impl Iterator<Item = SocketAddr>> {
-    #[cfg(test)]
-    LOOKUPS.set(LOOKUPS.get() + 1);
-    tokio::net::lookup_host(name).await
-}
-
-// Of one thread, as each of the tests that read it has.
-#[cfg(test)]
-thread_local!(pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
-
-async fn udp_tracker_to_socket_addrs(
+async fn udp_tracker_addrs(
+    resolver: &Resolver,
     host: url::Host<&str>,
     port: u16,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
@@ -175,7 +166,7 @@ async fn udp_tracker_to_socket_addrs(
 
             let mut v4: Option<SocketAddrV4> = None;
             let mut v6: Option<SocketAddrV6> = None;
-            for addr in lookup((name, port))
+            for addr in lookup(resolver, name, port)
                 .await
                 .with_context(|| format!("error looking up hostname {name}"))?
             {
@@ -438,7 +429,7 @@ impl TrackerComms {
 
             // This should retry forever until the addrs are resolved.
             let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port)
+                udp_tracker_addrs(client.resolver(), host.clone(), port)
                     .instrument(trace_span!("resolve", ?host))
                     .await
                     .or_else(|err| prev_addrs.ok_or(err))

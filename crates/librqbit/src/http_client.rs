@@ -1,7 +1,9 @@
 // Added by JaminB, 2026: how the session's HTTP client is made. Out of session.rs, since it is made for each tie.
 
+use std::sync::Arc;
+
 use anyhow::{Context, bail};
-use librqbit_dualstack_sockets::Tie;
+use librqbit_dualstack_sockets::{Resolve, Resolver, Tie};
 
 /// What stays the same from one tie to the next.
 pub(crate) struct HttpClientOptions {
@@ -9,6 +11,20 @@ pub(crate) struct HttpClientOptions {
     pub bind_device_name: Option<String>,
     pub user_agent: String,
     pub has_way_out: bool,
+    pub resolver: Resolver,
+}
+
+struct ForReqwest(Arc<dyn Resolve>);
+
+impl reqwest::dns::Resolve for ForReqwest {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let found = self.0.resolve(name.as_str());
+        Box::pin(async move {
+            // `reqwest` puts the port in.
+            let addrs = found.await?.into_iter().map(|ip| (ip, 0).into());
+            Ok(Box::new(addrs) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 impl HttpClientOptions {
@@ -59,6 +75,14 @@ impl HttpClientOptions {
         let builder = builder.tls_backend_preconfigured(
             crate::mozilla_roots::client_config().context("error configuring TLS")?,
         );
+
+        let builder = match &self.resolver {
+            // A proxy looks up all names but its own.
+            Some(resolver) if self.proxy_url.is_none() => {
+                builder.dns_resolver(Arc::new(ForReqwest(resolver.clone())))
+            }
+            _ => builder,
+        };
 
         // An idle connection would go on telling a tracker that we are there while the way out is shut.
         let builder = if self.has_way_out {

@@ -119,7 +119,7 @@ pub use clone_to_owned::CloneToOwned;
 pub use librqbit_core::magnet::*;
 pub use librqbit_core::peer_id::*;
 pub use librqbit_core::torrent_metainfo::*;
-pub use librqbit_dualstack_sockets::{Tie, WayOut};
+pub use librqbit_dualstack_sockets::{Resolve, Resolver, Tie, WayOut};
 
 #[cfg(test)]
 mod tests;

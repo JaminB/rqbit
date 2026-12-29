@@ -20,7 +20,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{HttpClient, TrackerComms, UdpTrackerClient, tracker_comms::LOOKUPS};
+use crate::{HttpClient, TrackerComms, UdpTrackerClient};
 
 const SOON: Duration = Duration::from_secs(10);
 const SILENT: Duration = Duration::from_secs(1);
@@ -57,7 +57,7 @@ impl Log {
 }
 
 async fn announce(way: &WayOut, trackers: &[String]) {
-    let udp = UdpTrackerClient::new(CancellationToken::new(), Some(&way.clone().into()))
+    let udp = UdpTrackerClient::new(CancellationToken::new(), Some(&way.clone().into()), None)
         .await
         .unwrap();
     let trackers: HashSet<_> = trackers.iter().map(|t| t.parse().unwrap()).collect();
@@ -108,24 +108,6 @@ async fn shut_for_25_hours_then_opened() {
     way.set_open(Tie::None);
     timeout(SOON, udp.recv(&mut buf)).await.unwrap().unwrap();
     timeout(SOON, http.accept()).await.unwrap().unwrap();
-}
-
-/// (Names of HTTP trackers are looked up by `reqwest`, which takes no resolver of ours yet.)
-#[tokio::test]
-async fn shut_means_no_lookup() {
-    LOOKUPS.set(0);
-    let way = WayOut::shut(Tie::None);
-    announce(&way, &["udp://tracker.invalid:1".to_owned()]).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(LOOKUPS.get(), 0);
-    way.set_open(Tie::None);
-    timeout(SOON, async {
-        while LOOKUPS.get() == 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
 }
 
 #[tokio::test]

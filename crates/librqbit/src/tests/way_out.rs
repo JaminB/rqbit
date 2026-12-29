@@ -312,6 +312,7 @@ fn http_client(way: &WayOut) -> HttpClient {
         bind_device_name: None,
         user_agent: "test".to_owned(),
         has_way_out: true,
+        resolver: None,
     };
     HttpClient::new(way.any(), move |tie| options.make(tie)).unwrap()
 }
@@ -424,6 +425,111 @@ async fn a_torrent_from_an_address_is_refused_while_shut() {
     let e = timeout(SOON, added).await.unwrap().err().unwrap();
     assert!(format!("{e:#}").contains("no way out"), "{e:#}");
     assert_eq!(world.http_tracker.times(), 0);
+}
+
+/// Says who was asked for, and that all of them are here.
+#[derive(Debug, Default)]
+struct Names {
+    asked: std::sync::Mutex<Vec<String>>,
+    refuses: bool,
+}
+
+impl crate::Resolve for Names {
+    fn resolve(
+        &self,
+        name: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<std::net::IpAddr>>> + Send>>
+    {
+        self.asked.lock().unwrap().push(name.to_owned());
+        let refuses = self.refuses;
+        Box::pin(async move {
+            if refuses {
+                return Err(std::io::Error::other("refused"));
+            }
+            Ok(vec![Ipv4Addr::LOCALHOST.into()])
+        })
+    }
+}
+
+/// None of them exists, so no other resolver finds them.
+async fn names_are_asked_of(names: Arc<Names>) {
+    let world = World::new().await;
+    let way = WayOut::shut(Tie::None);
+    let url = |scheme, name, at: &Heard| {
+        let port = at.addr.port();
+        format!("{scheme}://{name}.invalid:{port}/announce")
+            .parse()
+            .unwrap()
+    };
+    let options = SessionOptions {
+        dht: Some(DhtSessionConfig {
+            bootstrap_addrs: Some(vec![format!(
+                "bootstrap.invalid:{}",
+                world.bootstrap.addr.port()
+            )]),
+            port: None,
+            persistence: None,
+        }),
+        trackers: [
+            url("udp", "udp", &world.udp_tracker),
+            url("http", "http", &world.http_tracker),
+        ]
+        .into(),
+        disable_local_service_discovery: true,
+        way_out: Some(way.clone()),
+        resolver: Some(names.clone()),
+        ..Default::default()
+    };
+    let session = Session::new_with_opts(world.dir.path().join("files"), options)
+        .await
+        .unwrap();
+    // Without the trackers it names.
+    let info: crate::TorrentMetaV1Borrowed = crate::torrent_from_bytes(&world.torrent).unwrap();
+    let magnet = format!("magnet:?xt=urn:btih:{}", info.info_hash.as_string());
+    // It waits for a peer, who never answers.
+    let adding = tokio::spawn({
+        let session = session.clone();
+        async move {
+            session
+                .add_torrent(AddTorrent::from_url(magnet), None)
+                .await
+                .is_ok()
+        }
+    });
+    sleep(Duration::from_secs(2)).await;
+    assert!(names.asked.lock().unwrap().is_empty());
+
+    way.set_open(Tie::None);
+    let mut all = ["bootstrap.invalid", "http.invalid", "udp.invalid"].to_vec();
+    timeout(SOON, async {
+        while !all.is_empty() {
+            sleep(Duration::from_millis(20)).await;
+            let asked = names.asked.lock().unwrap();
+            all.retain(|name| !asked.iter().any(|a| a == name));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("not asked for {all:?}"));
+    sleep(Duration::from_secs(2)).await;
+    let reached =
+        [&world.udp_tracker, &world.http_tracker, &world.bootstrap].map(|h| h.times() > 0);
+    assert_eq!(reached, [!names.refuses; 3]);
+    adding.abort();
+    session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_resolver_is_asked_for_each_kind_and_not_while_shut() {
+    names_are_asked_of(Arc::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_resolver_means_no_packet() {
+    let names = Names {
+        refuses: true,
+        ..Default::default()
+    };
+    names_are_asked_of(Arc::new(names)).await;
 }
 
 fn connector(way: &WayOut, socks: Option<SocketAddr>) -> StreamConnectorArgs {

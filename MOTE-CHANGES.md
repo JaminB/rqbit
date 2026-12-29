@@ -63,7 +63,7 @@ With no stream waiting and no local peer, downloads behave as upstream.
 e2f221ca745c25c7790abb593ed260ce5a499fa1): `src`, `LICENSE`, `README.md`, and its `Cargo.toml` as the author wrote it.
 Its own lock file, workflow and `.gitignore` are left out. It came in unchanged; what was changed since says so in its first
 line: `bind_device.rs`, `connect.rs`, `error.rs`, `lib.rs`, `multicast.rs`, `socket.rs`, `traits.rs` and `Cargo.toml`, and
-`adapter.rs`, `cut.rs` and `way_out.rs` are new.
+`adapter.rs`, `cut.rs`, `resolve.rs` and `way_out.rs` are new.
 
 `librqbit-utp` asks crates.io for the same crate, so the workspace also names it under `[patch.crates-io]`. That does
 not reach a program that takes librqbit from here: it has to patch the crate itself, from the same commit, or its lock
@@ -103,6 +103,8 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
   minute waits for the minute too.
 - A joined group is not left at a shut: the system may still tell the local router of it. Local discovery's searches and
   answers are not sent.
+- `SessionOptions::resolver` looks up the names of trackers, of the DHT's bootstrap nodes and of web addresses. Without it the
+  system does, as before, and that may ask by any adapter, also under a tie. The proxy's own name is always the system's to look up.
 - A torrent from a web address is refused while it is shut, and so is a session with a blocklist or an allowlist from one.
 - `bind_device_name` works as before, and not together with `way_out`. A session refuses it on Windows as before, though the
   socket crate can do it there now: trackers over HTTP would go by any adapter.

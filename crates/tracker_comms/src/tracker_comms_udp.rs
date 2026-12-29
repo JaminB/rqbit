@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use librqbit_core::{hash_id::Id20, spawn_utils::spawn_with_cancel};
-use librqbit_dualstack_sockets::{BindDevice, Tied, UdpSocket};
+use librqbit_dualstack_sockets::{BindDevice, Resolver, Tied, UdpSocket};
 use parking_lot::RwLock;
 use rand::RngExt;
 use tokio_util::sync::CancellationToken;
@@ -249,6 +249,7 @@ struct ClientLocked {
 struct ClientShared {
     sock: UdpSocket,
     way: Tied,
+    resolver: Resolver,
     locked: RwLock<ClientLocked>,
 }
 
@@ -273,6 +274,8 @@ impl UdpTrackerClient {
     pub async fn new(
         cancel_token: CancellationToken,
         bind_device: Option<&BindDevice>,
+        // For the names of the trackers.
+        resolver: Resolver,
     ) -> anyhow::Result<Self> {
         let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
         let sock = UdpSocket::bind_udp(
@@ -288,6 +291,7 @@ impl UdpTrackerClient {
             state: Arc::new(ClientShared {
                 way: sock.tied(),
                 sock,
+                resolver,
                 locked: RwLock::new(Default::default()),
             }),
         };
@@ -302,6 +306,10 @@ impl UdpTrackerClient {
 
     pub(crate) fn way(&self) -> &Tied {
         &self.state.way
+    }
+
+    pub(crate) fn resolver(&self) -> &Resolver {
+        &self.state.resolver
     }
 
     async fn run(self) -> anyhow::Result<()> {

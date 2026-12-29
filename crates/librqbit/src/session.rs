@@ -65,7 +65,7 @@ use librqbit_core::{
     spawn_utils::spawn_with_cancel,
     torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info},
 };
-use librqbit_dualstack_sockets::{BindDevice, Tied, WayOut};
+use librqbit_dualstack_sockets::{BindDevice, Resolver, Tied, WayOut};
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
 use parking_lot::RwLock;
 use peer_binary_protocol::Handshake;
@@ -517,6 +517,11 @@ pub struct SessionOptions {
     /// it is shut sends nothing until it is opened. Not together with `bind_device_name`.
     pub way_out: Option<WayOut>,
 
+    /// Looks up the names of trackers, of the DHT's bootstrap nodes and of what is fetched from the web. Without it the
+    /// system does, which may ask by another adapter than the one the way out is tied to. Not asked with `proxy_url`,
+    /// where the proxy looks them up.
+    pub resolver: Resolver,
+
     /// Disable tracker communication
     pub disable_trackers: bool,
 
@@ -580,6 +585,7 @@ impl Default for SessionOptions {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             way_out: None,
+            resolver: None,
             disable_trackers: false,
             fastresume: false,
             persistence: None,
@@ -714,6 +720,7 @@ impl Session {
                         dht_config.bootstrap_addrs,
                         Some(token.clone()),
                         bind_device.as_ref(),
+                        opts.resolver.clone(),
                     )
                     .await
                     .context("error initializing persistent DHT")?
@@ -724,6 +731,7 @@ impl Session {
                         cancellation_token: Some(token.child_token()),
                         bind_device: bind_device.as_ref(),
                         listen_addr: Some(listen_addr),
+                        resolver: opts.resolver.clone(),
                         ..Default::default()
                     })
                     .await
@@ -811,6 +819,7 @@ impl Session {
                     bind_device_name: opts.bind_device_name.clone(),
                     user_agent: client_name_and_version.clone(),
                     has_way_out: opts.way_out.is_some(),
+                    resolver: opts.resolver.clone(),
                 };
                 let way = match &bind_device {
                     // Its dial to the proxy is not tied.
@@ -859,7 +868,7 @@ impl Session {
                 None
             } else {
                 Some(
-                    UdpTrackerClient::new(token.clone(), bind_device.as_ref())
+                    UdpTrackerClient::new(token.clone(), bind_device.as_ref(), opts.resolver.clone())
                         .await
                         .context("error creating UDP tracker client")?,
                 )
