@@ -852,6 +852,33 @@ async fn shut_cuts_a_dialled_peer_within_a_second() {
     session.stop().await;
 }
 
+/// Its dial may have failed because the adapter was gone. Else it would wait 10 seconds, and later an hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_ends_the_wait_for_a_peer_that_failed() {
+    let world = World::new().await;
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    drop(tcp);
+    let way = WayOut::open(Tie::None);
+    let (session, torrent) = listening(&world, &way, vec![addr]).await;
+    let stats = || torrent.live().unwrap().stats_snapshot().peer_stats;
+    // (Windows tries for two seconds.)
+    timeout(Duration::from_secs(8), async {
+        while stats().dead == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let tcp = TcpListener::bind(addr).await.unwrap();
+    way.set_open(loopback(1));
+    timeout(Duration::from_secs(5), tcp.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    session.stop().await;
+}
+
 /// And nobody is answered until the opening, then at the same port as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn shut_cuts_a_caller_within_a_second() {

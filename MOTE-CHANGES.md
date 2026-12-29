@@ -76,7 +76,7 @@ always, with its sockets bound, and sends nothing until it is opened: no peer is
 proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 
 - Shut is a wait, not a failure: no back-off grows, no DHT node counts as bad, nothing is a warning. At each opening
-  the bootstrap, the announces and the peers begin anew.
+  the bootstrap, the announces and the peers begin anew, also a peer that waits after a failed dial.
 - What is under way when it is shut is dropped: a dial, a tracker's answer, a DHT query, and every connection to a peer,
   dialled or accepted, directly or through the proxy. So it is at every change, also from open to open. A dialled peer is dialled
   anew at the opening, at once and without a failure counted.

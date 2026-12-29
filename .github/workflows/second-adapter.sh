@@ -20,6 +20,8 @@ wait || true
 
 echo "heard, by adapter, source and destination:"
 awk '{ split($5, from, "."); split($7, to, "."); print $2, from[1]"."from[2]"."from[3]"."from[4], to[1]"."to[2]"."to[3]"."to[4] }' "$heard" | sort | uniq -c
+# (One line was empty in the first run.)
+sed -i '/^$/d' "$heard"
 grep -v ' mote0 ' "$heard" | grep -q '> 192\.0\.2\.9\.9:' || { echo "the capture does not work"; exit 1; }
 if grep -v ' mote0 ' "$heard" | grep -v '> 192\.0\.2\.9\.9:'; then
   echo "sent by another adapter"
