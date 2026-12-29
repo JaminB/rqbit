@@ -19,7 +19,7 @@ Files under `crates/librqbit/src` were modified by JaminB (2026-12):
 - tests: `piece_tracker_review_tests.rs`, `piece_tracker_review2_tests.rs`,
   `piece_tracker_review3_tests.rs`, `piece_tracker_review4_tests.rs`,
   `piece_tracker_whole_tests.rs`, `tests/e2e_helpers.rs`, `tests/e2e_local_peer.rs`, `tests/e2e.rs`,
-  `tests/mod.rs`, `tests/test_util.rs`, `tests/not_built.rs`, `tests/way_out.rs`, `tests/certs/`
+  `tests/mod.rs`, `tests/test_util.rs`, `tests/not_built.rs`, `tests/proxy.rs`, `tests/way_out.rs`, `tests/certs/`
 
 In short:
 
@@ -93,6 +93,14 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 Without `way_out` nothing is asked or waited for. Changed for this: `crates/dht`, `crates/tracker_comms`,
 `crates/librqbit_lsd`, the session, the connector and the peer connection of `crates/librqbit`, and one field in
 `crates/rqbit/src/main.rs`. No longer public in the socket crate: `BindDevice::index`, `name` and `bind_sref`.
+
+## Nothing beside the proxy
+
+With `proxy_url` a session refuses a DHT, a listener and local service discovery as it is made, since none of them goes through
+the proxy. It has no socket for UDP trackers and does not ask them. (`rqbit --socks-url` and the desktop app therefore need
+those switched off too.) The login in the address is percent-decoded. Names of
+trackers are looked up at the proxy, with `socks5://` as with `socks5h://`. No error or log of the engine names the address;
+the debug log of `reqwest` names it, never the login.
 
 ## Features that can be left out
 
