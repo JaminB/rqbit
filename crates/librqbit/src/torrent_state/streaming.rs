@@ -351,6 +351,8 @@ impl ManagedTorrent {
         self.with_state(|state| {
             if let crate::ManagedTorrentState::Live(l) = &state {
                 l.reconnect_all_not_needed_peers();
+                // Those still connected: what it reads ahead may be missing though its start is here.
+                l.notify_new_pieces();
             }
         });
         true

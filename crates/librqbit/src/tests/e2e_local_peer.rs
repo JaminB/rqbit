@@ -2250,3 +2250,32 @@ async fn a_peer_that_says_much_starts_few_looks() -> anyhow::Result<()> {
     c.session.stop().await;
     Ok(())
 }
+
+/// A stream whose start is here reads ahead at once from a peer that stayed connected, though no read waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_opened_here_reads_ahead_at_once() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(4 * 32, 32).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let peer = Told::new(&film);
+    peer.has(0);
+    c.t.set_local_peer(Some(peer.clone()))?;
+    wait_for("the first piece", 20, || {
+        c.fetched().is_ok_and(|f| f.0 == film.piece as u64)
+    })
+    .await?;
+    c.session.update_only_files(&c.t, &HashSet::new()).await?;
+    // It looks once more, and then sleeps: nothing is selected and nothing read.
+    peer.has(1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    ensure!(c.fetched()?.0 == film.piece as u64, "it is not needed yet");
+    let _stream = c.t.clone().stream(0).await?;
+    wait_for("the next piece", SOON.as_secs(), || {
+        c.fetched().is_ok_and(|f| f.0 == 2 * film.piece as u64)
+    })
+    .await?;
+    c.session.stop().await;
+    Ok(())
+}
