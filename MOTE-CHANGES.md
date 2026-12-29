@@ -221,10 +221,35 @@ itself was found. A row can still miss by chance: T6 in about one of nine runs o
 of sixteen, and T18 more often by its limit of 1.5 s for any single play, which 2 of 20 plays without a local
 peer broke too.
 
-Not shown yet: that this way of judging catches a local peer that clings to its pieces. One that only
-stopped sending was run for 3 rounds of each row, with the engine as it is and with holds that never lapse.
-T6 missed by its share and its waste both times. Waits missed twice, by no more than chance makes: T6
-once (1.05 against 0.76 s, for a piece due before that peer stopped), T18 once (one play of 1.55 s, limit 1.5 s).
+That this way of judging catches a local peer that clings to its pieces was shown on 2026-12-29, on Linux runners of
+GitHub's ([run](https://github.com/JaminB/rqbit/actions/runs/52441610733)). The local peer stops sending (T6 after a tenth of
+the film, T18 from the start), 5 rounds, twice each; once with the engine as it is, once with holds that never lapse
+and no help for the first 12 s:
+
+| | the engine as it is | holds that never lapse |
+|---|---|---|
+| T6, longest wait in each of 10 plays | 0.61 to 1.07 s | 4.03 to 5.23 s |
+| T18, first piece in each of 10 plays | 0.22 to 0.34 s | 12.3 s in 7, 0.22 to 0.26 s in 3 |
+
+Both rows missed their bounds for it both times, T18 by the first piece and not by the longest wait. T6 always misses its share when
+the local peer stops, and by the longest wait it missed once with the engine as it is too (0.96 against 0.76 s): the size tells them apart.
+
+The other rows there, 5 rounds each: T9 missed one bound (2.31 pieces wasted in one play, allowed 2, without the
+local peer up to 1.94), and T18 with a sound local peer missed by the longest wait, 1.69 against 0.55 s. So T18 was
+played 50 rounds more, a number set beforehand ([run](https://github.com/JaminB/rqbit/actions/runs/52442799335)): median 0.79
+against 0.64 s, mean 0.83 against 0.80 s (chance alone gives as much in 24 and 68 of 100), over 1.5 s in 8 of 50 plays
+against 14 of 100. All ten medians kept their bound. The limit of 1.5 s for any single play does not hold on
+these runners with or without a local peer; it is left as it is.
+
+T1 wastes more there than the table above says: median 4.4 to 6.2 pieces in four runs of 5 rounds, against 1.1 to 2.4 without
+the local peer, and in three of the four a play broke the bound of 5.2 (worst 7.56). `mote-helpers-4`, from before the sockets were
+changed, does the same: 4.5 to 6.1, worst 7.88, one of three runs over ([run](https://github.com/JaminB/rqbit/actions/runs/52446143403)).
+The whole film still came sooner in each run, 1.74 to 1.83 s against 2.15 to 2.24 s. Why the runners differ from the PC of the
+table was not looked into. T2 to T5, T7, T8, T19 to T21 and the two other tests of the gate kept all bounds (T2 five times one round).
+
+The whole workspace, `rqbit` and the desktop app included, was built and tested there with the default features on
+Windows, macOS and Linux the same day ([run](https://github.com/JaminB/rqbit/actions/runs/52440916772)): 390, 389 and
+398 tests passed, none failed; 21, 21 and 22 are ignored. On macOS three more were left out (see `mote.yml`).
 
 A new stream, 60 starts each, before the fix: with 0, 20, 100 and 300 ordinary peers let go the local
 peer was lost in 0, 2, 35 and 50 starts, of the ordinary ones about 3 % in each row. The local peer is woken while
