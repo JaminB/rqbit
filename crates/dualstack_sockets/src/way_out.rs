@@ -7,7 +7,7 @@ use std::{
     future::poll_fn,
     net::{Ipv4Addr, Ipv6Addr},
     pin::pin,
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
     task::{Poll, ready},
 };
 
@@ -113,6 +113,11 @@ impl WayOut {
         self.0.borrow().tie.clone()
     }
 
+    pub(crate) fn number_and_tie(&self) -> (u64, Tie) {
+        let s = self.0.borrow();
+        (s.number, s.tie.clone())
+    }
+
     /// How many connections had another address than that of the adapter they were held to: another program turned them
     /// round. Each was closed at once.
     pub fn aside(&self) -> u64 {
@@ -158,6 +163,15 @@ impl WayOut {
             way: self.clone(),
             tie: None,
             adapter: None,
+            made: None,
+        }
+    }
+
+    /// For something that sends by a socket that is made again at each new tie.
+    pub(crate) fn following(&self, made: Arc<Made>) -> Tied {
+        Tied {
+            made: Some(made),
+            ..self.any()
         }
     }
 
@@ -167,6 +181,7 @@ impl WayOut {
             way: self.clone(),
             tie: Some(tie),
             adapter: None,
+            made: None,
         }
     }
 }
@@ -178,6 +193,32 @@ pub struct Tied {
     tie: Option<Tie>,
     /// Of a socket under a `Tie::Device`.
     pub(crate) adapter: Option<Arc<Adapter>>,
+    made: Option<Arc<Made>>,
+}
+
+/// The newest of a line of sockets, each made for a new tie: under which number it was made or found fit, and how it sees
+/// the way out. Its lock is never held while the way out is asked, which would be the other way round in `fits`.
+#[derive(Debug)]
+pub(crate) struct Made(RwLock<(u64, Tied)>);
+
+impl Made {
+    pub(crate) fn new(number: u64, tied: Tied) -> Self {
+        Self(RwLock::new((number, tied)))
+    }
+
+    pub(crate) fn set(&self, number: u64, tied: Tied) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = (number, tied);
+    }
+
+    pub(crate) fn number(&self) -> u64 {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// Under another number the next send or receive makes a socket first.
+    fn fits(&self, s: &State) -> bool {
+        let g = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        g.0 != s.number || g.1.fits(s)
+    }
 }
 
 /// Always open.
@@ -190,8 +231,16 @@ impl Default for Tied {
 impl Tied {
     fn fits(&self, s: &State) -> bool {
         s.is_open()
-            && self.tie.as_ref().is_none_or(|t| *t == s.tie)
-            && !self.adapter.as_ref().is_some_and(|a| a.is_gone())
+            && self
+                .tie
+                .as_ref()
+                .is_none_or(|t| self.is_held_as(t) && *t == s.tie)
+            && self.made.as_ref().is_none_or(|m| m.fits(s))
+    }
+
+    /// The thing was tied so, and its adapter is still there.
+    pub(crate) fn is_held_as(&self, tie: &Tie) -> bool {
+        self.tie.as_ref() == Some(tie) && !self.adapter.as_ref().is_some_and(|a| a.is_gone())
     }
 
     /// While the answer is held, nobody can shut the way: hold it over one system call, never over an `await`.

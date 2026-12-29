@@ -94,7 +94,7 @@ async fn a_shut_socket_is_bound_and_sends_nothing() {
 }
 
 #[tokio::test]
-async fn a_socket_made_under_another_tie_never_sends() {
+async fn no_socket_sends_under_a_tie_it_cannot_have() {
     for made in [Tie::Pending, Tie::None, device(1)] {
         let way = WayOut::shut(made);
         let (sock, at) = (socket(&way), listener());
@@ -252,17 +252,118 @@ async fn the_number_is_looked_up_each_time() {
     }
 }
 
+/// Whatever it was made under, also one that could not be held then, and as the adapter comes back with the same name,
+/// number and address.
 #[tokio::test]
-async fn a_socket_from_before_the_adapter_went_is_mute() {
+async fn a_new_tie_reaches_live_udp_sockets() {
+    let at = listener();
+    let to = at.local_addr().unwrap();
+    for made in [Tie::Pending, Tie::None, device(1), loopback(1)] {
+        let way = WayOut::shut(made.clone());
+        let sock = socket(&way);
+        for seen in 2..5 {
+            way.set_shut_as(loopback(seen));
+            assert_all_shut(every_send(&sock, to).await);
+            way.set_open(loopback(seen));
+            for sent in every_send(&sock, to).await {
+                assert_eq!(sent.unwrap(), 2, "{made:?}");
+            }
+            assert_hears(&at, 3).await;
+            assert!(sock.tied().now().is_ok());
+        }
+        // One that is not there, and then none.
+        way.set_open(device(9));
+        assert_all_shut(every_send(&sock, to).await);
+        assert_silent(&at).await;
+        way.set_open(Tie::None);
+        assert_eq!(sock.send_to(b"ab", to).await.unwrap(), 2);
+        assert_hears(&at, 1).await;
+    }
+}
+
+/// (macOS has 127.0.0.1 only.)
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_new_address_of_the_adapter_is_taken() {
     let way = WayOut::open(loopback(1));
     let (sock, at) = (socket(&way), listener());
     let to = at.local_addr().unwrap();
-    // Gone and back, with the same name, number and address.
-    way.set_shut_as(loopback(2));
-    way.set_open(loopback(2));
-    assert_all_shut(every_send(&sock, to).await);
-    assert_silent(&at).await;
-    assert_eq!(socket(&way).send_to(b"ab", to).await.unwrap(), 2);
+    let Tie::Device { name, v6, seen, .. } = loopback(2) else {
+        unreachable!()
+    };
+    let v4 = Ipv4Addr::new(127, 0, 0, 2);
+    way.set_open(Tie::Device { name, v4, v6, seen });
+    sock.send_to(b"ab", to).await.unwrap();
+    let (_, from) = timeout(SOON, at.recv_from(&mut [0; 9]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from.ip(), v4);
+}
+
+/// Nobody sends meanwhile, and the answer comes to the new socket.
+#[tokio::test]
+async fn the_receive_loop_wakes() {
+    let way = WayOut::open(Tie::None);
+    let (sock, at) = (std::sync::Arc::new(socket(&way)), listener());
+    let receive = tokio::spawn({
+        let sock = sock.clone();
+        async move { sock.recv_from(&mut [0; 9]).await.map(|r| r.0) }
+    });
+    tokio::time::sleep(SILENT).await;
+    way.set_open(loopback(1));
+    tokio::time::sleep(SILENT).await;
+    sock.send_to(b"ab", at.local_addr().unwrap()).await.unwrap();
+    let (_, from) = timeout(SOON, at.recv_from(&mut [0; 9]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(from, sock.bind_addr());
+    at.send_to(b"abc", from).await.unwrap();
+    let len = timeout(SOON, receive).await.unwrap().unwrap().unwrap();
+    assert_eq!(len, 3);
+}
+
+/// While others send without a pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_sent_between_the_two_ties() {
+    let way = WayOut::open(loopback(0));
+    let (sock, at) = (std::sync::Arc::new(socket(&way)), listener());
+    let to = at.local_addr().unwrap();
+    let senders = [(); 2].map(|()| {
+        let sock = sock.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = sock.send_to(b"ab", to).await;
+                tokio::task::yield_now().await;
+            }
+        })
+    });
+    let mut before = std::collections::HashSet::new();
+    let hear = async |wait| {
+        let mut heard = vec![];
+        let hear = async {
+            loop {
+                heard.push(at.recv_from(&mut [0; 9]).await.unwrap().1);
+            }
+        };
+        let _ = timeout(wait, hear).await;
+        heard
+    };
+    for seen in 1..20 {
+        before.extend(hear(Duration::from_millis(20)).await);
+        way.set_shut_as(loopback(seen));
+        // What was on its way.
+        before.extend(hear(Duration::from_millis(20)).await);
+        assert!(hear(Duration::from_millis(20)).await.is_empty());
+        way.set_open(loopback(seen));
+        let after = hear(Duration::from_millis(20)).await;
+        assert!(!after.is_empty());
+        assert!(after.iter().all(|from| !before.contains(from)));
+    }
+    for sender in senders {
+        sender.abort();
+    }
 }
 
 /// Before anybody has shut the way.

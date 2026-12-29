@@ -271,6 +271,49 @@ async fn a_shut_session_sends_nothing_to_its_proxy_for_a_restored_torrent() {
     a_shut_session_sends_nothing(true, true).await;
 }
 
+/// Made as the bridge makes it at the start of the PC, before the VPN is there. Each new tie reaches all of its sockets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_session_follows_the_tie() {
+    let world = World::new().await;
+    let way = WayOut::shut(Tie::Pending);
+    let session = world.session(&way, false).await;
+    world.add(&session).await;
+    let awaited = [
+        // The trackers answered or were asked twice within the minute, so later they are not asked at once.
+        (&world.udp_tracker, 1),
+        (&world.http_tracker, 1),
+        (&world.peer, 3),
+        (&world.bootstrap, 3),
+    ];
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        world.heard().iter().all(|h| h.1 == 0),
+        "{:?}",
+        world.heard()
+    );
+    for (seen, tie) in [loopback(1), loopback(2), Tie::None]
+        .into_iter()
+        .enumerate()
+    {
+        way.set_open(tie);
+        let before = awaited.map(|(h, _)| h.times());
+        timeout(SOON, async {
+            while awaited
+                .iter()
+                .zip(before)
+                .any(|((h, rounds), before)| seen < *rounds && h.times() == before)
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("round {seen}: {:?}", world.heard()));
+        way.set_shut();
+        sleep(Duration::from_millis(300)).await;
+    }
+    session.stop().await;
+}
+
 /// The tracker would keep it; so we end it, and nothing is left that could send once it is shut.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_idle_connection_outlives_an_answer() {

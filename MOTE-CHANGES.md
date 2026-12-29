@@ -83,7 +83,9 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 - What the system has not sent yet of such a connection is thrown away. Closing it sends one last packet (RST) after the shut, and a name being looked up as the way is shut may still be asked for some seconds.
 - No connection to a tracker is kept after its answer.
 - The way out also has a tie, `Tie`: any adapter, a certain one, or one not known yet. Each socket remembers the tie it was
-  made with and sends nothing while the way out has another one. The proxy is not
+  made with and sends nothing while the way out has another one. For the DHT, the UDP trackers and uTP a new socket is made at
+  each new tie, and what they were about to receive comes by that one; at the same port if one was asked for and it is free. (The
+  options `librqbit-utp` sets, no fragments and a larger buffer, are not set again.) The proxy is not
   asked under a tie to an adapter: `proxy_url` under such a tie finds no peer and says nothing.
 - For HTTP there is a client for each tie. Held to an adapter it is bound to the adapter's address and, but on Windows, tied to
   the adapter; it reads no proxy from the environment. Without such a tie it reads one, as before.
@@ -91,13 +93,13 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
   adapter itself (`IP_UNICAST_IF`, `IP_BOUND_IF`, `SO_BINDTODEVICE`), whatever address was asked for. IPv6 destinations are refused. The
   adapter's number is looked up by its name for each socket. A connection that turns out to have another address is closed and
   counted (`WayOut::aside`): a VPN program or a firewall can turn one round.
-- A socket that cannot be held to its adapter, or whose adapter is not known yet, sends nothing for good and is bound to
-  loopback; so a listener made then is not reached from outside.
+- A socket that cannot be held to its adapter, or whose adapter is not known yet, sends nothing until the next change and is
+  bound to loopback; so a listener made then is not reached from outside.
 - After an error the socket looks whether its adapter is still there under the same number, and if not it sends nothing any
   more. A failed receive waits for the next change of the way out, or 5 seconds, and ends neither the DHT nor a loop.
 - Local discovery is for the home network: under a tie to an adapter, or to one not known yet, it joins no group and sends
   nothing. Its list of adapters is read when its socket is made. So an adapter that comes up later, as a VPN's does, is not
-  joined, and a socket made anew after a change of the tie reads the list anew.
+  joined, and a session made anew reads the list anew: this socket alone does not follow the tie.
 - At an opening each torrent announces to each of its trackers at once, unless that tracker answered it less than a minute
   ago: then when the minute is over. An announce without an answer is repeated at once one time; the next within the same
   minute waits for the minute too.

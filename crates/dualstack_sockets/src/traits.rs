@@ -43,13 +43,8 @@ impl PollSendToVectored for crate::UdpSocket {
         bufs: &[std::io::IoSlice<'_>],
         target: SocketAddr,
     ) -> Poll<std::io::Result<usize>> {
-        let _open = match self.hold() {
-            Ok(open) => open,
-            Err(e) => return Poll::Ready(Err(e)),
-        };
-        let target = self.convert_addr_for_send(target)?;
-        self.socket()
-            .poll_send_to_vectored(cx, bufs, target)
-            .map(|r| self.sent(r))
+        self.poll_send_by_newest(target, |sock, target| {
+            sock.poll_send_to_vectored(cx, bufs, target)
+        })
     }
 }
