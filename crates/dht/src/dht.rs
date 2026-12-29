@@ -443,10 +443,13 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
                 debug!("error response: {e:?}");
                 return Err(Error::ErrorResponse);
             }
+            Err(Error::Shut) => {
+                // It was not asked: the next answer that names it has it asked.
+                self.useful_nodes.write().retain(|n| n.addr != addr);
+                return Err(Error::Shut);
+            }
             Err(e) => {
-                if !matches!(e, Error::Shut) {
-                    self.mark_node_error(addr);
-                }
+                self.mark_node_error(addr);
                 return Err(e);
             }
         };

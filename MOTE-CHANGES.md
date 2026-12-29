@@ -84,13 +84,15 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
   made with and sends nothing while the way out has another one. Held to a certain adapter are so far only what
   upstream's `bind_device_name` could hold: nothing on Windows and macOS, where such a socket stays mute. Trackers over HTTP and
   the proxy are not asked under such a tie: `proxy_url` under a tie finds no peer and says nothing.
+- A tracker is announced to at once at an opening, unless it answered less than a minute ago: then when the minute is over.
 - A torrent from a web address is refused while it is shut, and so is a session with a blocklist or an allowlist from one.
 - `bind_device_name` works as before, and not together with `way_out`.
-- Not covered yet: connections that stand when it is shut. And with a listener, callers are served as before.
+- A magnet added while it is shut waits for its peers without an end: its caller needs a way to give up.
+- Not covered yet: TCP connections that stand when it is shut. (Over uTP they end, since their next send fails.) And with a listener, callers are served as before.
 
 Without `way_out` nothing is asked or waited for. Changed for this: `crates/dht`, `crates/tracker_comms`,
 `crates/librqbit_lsd`, the session, the connector and the peer connection of `crates/librqbit`, and one field in
-`crates/rqbit/src/main.rs`.
+`crates/rqbit/src/main.rs`. No longer public in the socket crate: `BindDevice::index`, `name` and `bind_sref`.
 
 ## Nothing beside the proxy
 

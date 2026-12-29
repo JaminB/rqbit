@@ -141,3 +141,44 @@ async fn a_shut_way_marks_no_node() {
         );
     });
 }
+
+/// The far node is in no routing table: only the root's answers to `get_peers` name it.
+#[tokio::test]
+async fn a_node_cut_short_is_asked_again_at_once() {
+    let root = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let far = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let root_addr = root.local_addr().unwrap();
+    let far_port = far.local_addr().unwrap().port();
+    let mut table = RoutingTable::new(Id20::new([1; 20]), None);
+    table.add_node(Id20::new([2; 20]), root_addr);
+    tokio::spawn(async move {
+        let mut buf = [0; 1500];
+        loop {
+            let (len, from) = root.recv_from(&mut buf).await.unwrap();
+            let msg = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..len]).unwrap();
+            let mut answer = b"d1:rd2:id20:".to_vec();
+            answer.extend([2; 20]);
+            if matches!(msg.kind, MessageKind::GetPeersRequest(_)) {
+                answer.extend(b"5:nodes26:");
+                answer.extend([3; 20]);
+                answer.extend([127, 0, 0, 1]);
+                answer.extend(far_port.to_be_bytes());
+            }
+            let tid: &[u8] = msg.transaction_id.as_ref();
+            answer.extend(format!("e1:t{}:", tid.len()).bytes());
+            answer.extend(tid);
+            answer.extend(b"1:y1:re");
+            root.send_to(&answer, from).await.unwrap();
+        }
+    });
+    let way = WayOut::open(Tie::None);
+    let dht = start(&way, root_addr.to_string(), Some(table)).await;
+    let _peers = dht.get_peers(Id20::new([3; 20]), None);
+    let get_peers = |q: &str| q == "get_peers";
+    assert!(asked(&far, SOON, get_peers).await);
+    way.set_shut();
+    tokio::time::sleep(SILENT).await;
+    while far.try_recv(&mut [0; 1500]).is_ok() {}
+    way.set_open(Tie::None);
+    assert!(asked(&far, SOON, get_peers).await);
+}
