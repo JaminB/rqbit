@@ -25,11 +25,12 @@ use tracing::trace;
 use tracing::trace_span;
 use url::Url;
 
+use crate::HttpClient;
 use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
-use librqbit_dualstack_sockets::Tied;
+use librqbit_dualstack_sockets::{Resolver, lookup};
 
 pub struct TrackerComms {
     info_hash: Id20,
@@ -39,9 +40,7 @@ pub struct TrackerComms {
     tx: Sender,
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
-    reqwest_client: reqwest::Client,
-    /// The way out, as the sockets of `reqwest_client` see it.
-    http_way: Tied,
+    http: Arc<HttpClient>,
     key: u32,
 }
 
@@ -156,18 +155,8 @@ enum UdpTrackerResolveResult {
     Two(SocketAddrV4, SocketAddrV6),
 }
 
-/// Every name goes through here, so that a test can count them.
-async fn lookup(name: (&str, u16)) -> std::io::Result<impl Iterator<Item = SocketAddr>> {
-    #[cfg(test)]
-    LOOKUPS.set(LOOKUPS.get() + 1);
-    tokio::net::lookup_host(name).await
-}
-
-// Of one thread, as each of the tests that read it has.
-#[cfg(test)]
-thread_local!(pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
-
-async fn udp_tracker_to_socket_addrs(
+async fn udp_tracker_addrs(
+    resolver: &Resolver,
     host: url::Host<&str>,
     port: u16,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
@@ -177,7 +166,7 @@ async fn udp_tracker_to_socket_addrs(
 
             let mut v4: Option<SocketAddrV4> = None;
             let mut v6: Option<SocketAddrV6> = None;
-            for addr in lookup((name, port))
+            for addr in lookup(resolver, name, port)
                 .await
                 .with_context(|| format!("error looking up hostname {name}"))?
             {
@@ -212,8 +201,7 @@ impl TrackerComms {
         stats: Box<dyn TorrentStatsProvider>,
         force_interval: Option<Duration>,
         announce_port: u16,
-        reqwest_client: reqwest::Client,
-        http_way: Tied,
+        http: Arc<HttpClient>,
         // None: `udp:` trackers are not asked.
         udp_client: Option<UdpTrackerClient>,
     ) -> Option<BoxStream<'static, SocketAddr>> {
@@ -252,8 +240,7 @@ impl TrackerComms {
                 force_tracker_interval: force_interval,
                 tx,
                 announce_port,
-                reqwest_client,
-                http_way,
+                http,
                 key: rand::random(),
             });
             let mut futures = FuturesUnordered::new();
@@ -311,7 +298,8 @@ impl TrackerComms {
     async fn task_single_tracker_monitor_http(&self, tracker_url: Url) -> anyhow::Result<()> {
         // Begun anew at each opening, so the tracker is told of an address that may be new.
         let last = LastAnnounce::default();
-        self.http_way
+        self.http
+            .way()
             .while_open(|| self.monitor_http(&tracker_url, &last))
             .await
     }
@@ -374,7 +362,7 @@ impl TrackerComms {
         url.set_query(Some(&queries));
 
         last.goes_out();
-        let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
+        let response: reqwest::Response = self.http.get()?.get(url).send().await?;
         if !response.status().is_success() {
             last.is_answered();
             anyhow::bail!("tracker responded with {:?}", response.status());
@@ -441,7 +429,7 @@ impl TrackerComms {
 
             // This should retry forever until the addrs are resolved.
             let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port)
+                udp_tracker_addrs(client.resolver(), host.clone(), port)
                     .instrument(trace_span!("resolve", ?host))
                     .await
                     .or_else(|err| prev_addrs.ok_or(err))

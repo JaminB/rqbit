@@ -59,6 +59,7 @@ pub mod http_api;
 pub mod http_api_client;
 #[cfg(any(feature = "http-api", feature = "http-api-client"))]
 pub mod http_api_types;
+mod http_client;
 #[cfg_attr(not(feature = "blocklist"), path = "ip_ranges_off.rs")]
 mod ip_ranges;
 pub mod limits;
@@ -118,7 +119,7 @@ pub use clone_to_owned::CloneToOwned;
 pub use librqbit_core::magnet::*;
 pub use librqbit_core::peer_id::*;
 pub use librqbit_core::torrent_metainfo::*;
-pub use librqbit_dualstack_sockets::{Tie, WayOut};
+pub use librqbit_dualstack_sockets::{Resolve, Resolver, Tie, WayOut};
 
 #[cfg(test)]
 mod tests;

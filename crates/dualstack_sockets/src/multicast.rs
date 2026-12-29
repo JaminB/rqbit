@@ -69,7 +69,7 @@ impl MulticastUdpSocket {
             reuseport: true,
             device: bind_device,
         };
-        let sock = UdpSocket::bind_udp(bind_addr, opts)?;
+        let sock = UdpSocket::bind_udp_once(bind_addr, opts)?;
         let sock = Self {
             sock,
             ipv4_addr: ipv4_mcast_addr,

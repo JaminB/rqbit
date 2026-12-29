@@ -1,7 +1,9 @@
-// Modified by JaminB, 2026: each socket is held to its tie and remembers it, and sends nothing while the way out is shut.
+// Modified by JaminB, 2026: each socket is held to its tie and remembers it, sends nothing while the way out is shut, and
+// a UDP socket is made again at a new tie.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    sync::{Arc, PoisonError, RwLock},
     task::Poll,
     time::Duration,
 };
@@ -14,7 +16,7 @@ use crate::{
     adapter::Adapter,
     addr::{ToV6Mapped, TryToV4},
     bind_device::BindDevice,
-    way_out::{State, Tied},
+    way_out::{Made, State, Tied},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -70,15 +72,34 @@ pub struct MaybeDualstackSocket<S> {
     addr_kind: SocketAddrKind,
     /// None: made without a way out, so nothing is asked.
     pub(crate) tied: Option<Tied>,
+    again: Option<Again<S>>,
+}
+
+/// How to make a UDP socket for the next tie. The first one stays, since `socket()` lends it out: it sends nothing under
+/// another tie and is not listened to.
+struct Again<S> {
+    addr: SocketAddr,
+    request_dualstack: bool,
+    reuseport: bool,
+    device: BindDevice,
+    way: Tied,
+    /// If it is not the first. Its lock is never asked for while the way out is held.
+    newest: RwLock<Option<Arc<MaybeDualstackSocket<S>>>>,
+    made: Arc<Made>,
 }
 
 impl<S> MaybeDualstackSocket<S> {
+    /// The one it was made with. What a UDP socket sends and receives after a new tie goes by another one, which has none of
+    /// the options set here.
     pub fn socket(&self) -> &S {
         &self.socket
     }
 
     /// The way out as this socket sees it. What is sent past the wrapper, by `socket()`, does not ask it.
     pub fn tied(&self) -> Tied {
+        if let Some(again) = &self.again {
+            return again.device.way().following(again.made.clone());
+        }
         self.tied.clone().unwrap_or_default()
     }
 
@@ -124,12 +145,21 @@ impl<S> MaybeDualstackSocket<S> {
 
     /// What the system answered to a send.
     pub(crate) fn sent(&self, r: std::io::Result<usize>) -> std::io::Result<usize> {
-        if let (Err(e), Some(adapter)) = (&r, self.adapter())
+        if let Err(e) = &r
             && e.kind() != std::io::ErrorKind::WouldBlock
         {
-            adapter.look();
+            self.look_at_adapter();
         }
         r
+    }
+
+    /// After an error. Never while the way out is held: it is told.
+    fn look_at_adapter(&self) {
+        if let Some(tied) = &self.tied
+            && tied.adapter.as_ref().is_some_and(|a| a.look())
+        {
+            tied.count_gone();
+        }
     }
 }
 
@@ -137,10 +167,19 @@ impl MaybeDualstackSocket<Socket> {
     /// Held to an adapter, only the port of `addr` counts. A socket that cannot be held, or not yet, is mute; so that
     /// nobody reaches it by another adapter either, it is bound to loopback.
     fn bind(addr: SocketAddr, opts: BindOpts, is_udp: bool) -> crate::Result<Self> {
-        let Some(way) = opts.device.map(BindDevice::way) else {
+        let tie = opts.device.map(|device| device.way().tie());
+        Self::bind_as(addr, opts, is_udp, tie)
+    }
+
+    fn bind_as(
+        addr: SocketAddr,
+        opts: BindOpts,
+        is_udp: bool,
+        tie: Option<Tie>,
+    ) -> crate::Result<Self> {
+        let Some(tie) = tie else {
             return Self::bind_tied(addr, opts, is_udp, None);
         };
-        let tie = way.tie();
         let held_at = match &tie {
             Tie::None => Some(addr),
             Tie::Pending => None,
@@ -280,6 +319,7 @@ impl MaybeDualstackSocket<Socket> {
             socket,
             addr_kind,
             tied,
+            again: None,
         })
     }
 }
@@ -333,6 +373,7 @@ impl TryFrom<std::os::fd::OwnedFd> for MaybeDualstackSocket<tokio::net::TcpListe
         Ok(Self {
             addr_kind,
             tied: None,
+            again: None,
             socket: tokio::net::TcpListener::from_std(std::net::TcpListener::from(sock))
                 .map_err(Error::TokioFromStd)?,
         })
@@ -351,6 +392,7 @@ impl MaybeDualstackSocket<tokio::net::TcpListener> {
                 .map_err(Error::TokioFromStd)?,
             addr_kind: sock.addr_kind,
             tied: sock.tied,
+            again: None,
         })
     }
 
@@ -422,8 +464,35 @@ pub mod axum {
 }
 
 impl MaybeDualstackSocket<tokio::net::UdpSocket> {
+    /// Under a way out it follows the tie: at a new one the next send or receive goes by a new socket, at the same port if
+    /// that is free and `addr` names one.
     pub fn bind_udp(addr: SocketAddr, opts: BindOpts) -> crate::Result<Self> {
-        let sock = MaybeDualstackSocket::bind(addr, opts, true)?;
+        let Some(device) = opts.device else {
+            return Self::bind_udp_as(addr, opts, None);
+        };
+        let (number, tie) = device.way().number_and_tie();
+        let mut sock = Self::bind_udp_as(addr, opts, Some(tie))?;
+        let made = Made::new(number, sock.tied.clone().unwrap_or_default());
+        sock.again = Some(Again {
+            addr,
+            request_dualstack: opts.request_dualstack,
+            reuseport: opts.reuseport,
+            device: device.clone(),
+            way: device.way().any(),
+            newest: RwLock::new(None),
+            made: Arc::new(made),
+        });
+        Ok(sock)
+    }
+
+    /// For the tie of now only.
+    pub(crate) fn bind_udp_once(addr: SocketAddr, opts: BindOpts) -> crate::Result<Self> {
+        let tie = opts.device.map(|device| device.way().tie());
+        Self::bind_udp_as(addr, opts, tie)
+    }
+
+    fn bind_udp_as(addr: SocketAddr, opts: BindOpts, tie: Option<Tie>) -> crate::Result<Self> {
+        let sock = MaybeDualstackSocket::bind_as(addr, opts, true, tie)?;
 
         debug!(addr=?sock.bind_addr(), requested_addr=?addr, dualstack = sock.is_dualstack(), "listening on UDP");
 
@@ -432,41 +501,111 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
                 .map_err(Error::TokioFromStd)?,
             addr_kind: sock.addr_kind,
             tied: sock.tied,
+            again: None,
         })
     }
 
-    pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let (size, addr) = loop {
-            let n = self.tied.as_ref().map_or(0, Tied::number);
-            match (self.socket.recv_from(buf).await, self.adapter(), &self.tied) {
-                // That of an adapter that is off or gone lasts. The caller would end, or go round and round.
-                (Err(e), Some(adapter), Some(tied)) if !is_datagram_error(&e) => {
-                    debug!("error receiving: {e:#}");
-                    adapter.look();
-                    let change = tied.race(n, std::future::pending::<()>());
-                    let _ = tokio::time::timeout(RECEIVE_AGAIN, change).await;
+    /// The socket for the tie of now, if it is not this one. Made here at most once for each number of the way out.
+    fn newest(&self) -> Option<Arc<Self>> {
+        let again = self.again.as_ref()?;
+        let way = again.device.way();
+        if again.made.number() == way.number() {
+            let newest = again.newest.read();
+            return newest.unwrap_or_else(PoisonError::into_inner).clone();
+        }
+        let mut newest = again.newest.write().unwrap_or_else(PoisonError::into_inner);
+        let (number, tie) = way.number_and_tie();
+        // Another thread may have been here before.
+        if again.made.number() != number {
+            let is_held = |sock: &Self| sock.tied.as_ref().is_some_and(|t| t.is_held_as(&tie));
+            if is_held(self) {
+                *newest = None;
+            } else if tie != Tie::Pending && !newest.as_deref().is_some_and(is_held) {
+                // The old one may be all that holds the port.
+                *newest = None;
+                match self.make_again(again, &tie) {
+                    Ok(sock) => *newest = Some(Arc::new(sock)),
+                    Err(e) => warn!("no socket for a new tie, so nothing is sent: {e:#}"),
                 }
-                (r, ..) => break r?,
             }
+            let sock = newest.as_deref().unwrap_or(self);
+            again
+                .made
+                .set(number, sock.tied.clone().unwrap_or_default());
+        }
+        newest.clone()
+    }
+
+    fn make_again(&self, again: &Again<tokio::net::UdpSocket>, tie: &Tie) -> crate::Result<Self> {
+        let make = |port| {
+            let opts = BindOpts {
+                request_dualstack: again.request_dualstack,
+                reuseport: again.reuseport,
+                device: Some(&again.device),
+            };
+            let addr = SocketAddr::new(again.addr.ip(), port);
+            Self::bind_udp_as(addr, opts, Some(tie.clone()))
+        };
+        match make(again.addr.port()) {
+            // The first one has the port, or another program by now.
+            Err(Error::Bind(_)) if again.addr.port() != 0 => make(0),
+            r => r,
+        }
+    }
+
+    pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        let (size, addr) = match &self.again {
+            Some(again) => self.recv_by_newest(&again.way, buf).await?,
+            None => self.socket.recv_from(buf).await?,
         };
         Ok((size, addr.try_to_ipv4()))
     }
 
+    async fn recv_by_newest(
+        &self,
+        way: &Tied,
+        buf: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr)> {
+        loop {
+            // Before the socket is chosen: a change since then ends the wait on it.
+            let n = way.number();
+            let newest = self.newest();
+            let sock = newest.as_deref().unwrap_or(self);
+            match (
+                way.race(n, sock.socket.recv_from(buf)).await,
+                sock.adapter(),
+            ) {
+                (Err(_), _) => {}
+                // That of an adapter that is off or gone lasts. The caller would end, or go round and round.
+                (Ok(Err(e)), Some(_)) if !is_datagram_error(&e) => {
+                    debug!("error receiving: {e:#}");
+                    sock.look_at_adapter();
+                    let change = way.race(n, std::future::pending::<()>());
+                    let _ = tokio::time::timeout(RECEIVE_AGAIN, change).await;
+                }
+                (Ok(r), _) => return r,
+            }
+        }
+    }
+
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
-        let target = self.convert_addr_for_send(target)?;
         if self.tied.is_none() {
+            let target = self.convert_addr_for_send(target)?;
             return self.socket.send_to(buf, target).await;
         }
         loop {
+            let newest = self.newest();
+            let sock = newest.as_deref().unwrap_or(self);
+            let target = sock.convert_addr_for_send(target)?;
             let sent = {
-                let _open = self.hold()?;
-                self.socket.try_send_to(buf, target)
+                let _open = sock.hold()?;
+                sock.socket.try_send_to(buf, target)
             };
             match sent {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.socket.writable().await?
+                    sock.socket.writable().await?
                 }
-                sent => return self.sent(sent),
+                sent => return sock.sent(sent),
             }
         }
     }
@@ -477,13 +616,21 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
         buf: &[u8],
         target: SocketAddr,
     ) -> Poll<std::io::Result<usize>> {
-        let _open = match self.hold() {
-            Ok(open) => open,
-            Err(e) => return Poll::Ready(Err(e)),
+        self.poll_send_by_newest(target, |sock, target| sock.poll_send_to(cx, buf, target))
+    }
+
+    pub(crate) fn poll_send_by_newest(
+        &self,
+        target: SocketAddr,
+        send: impl FnOnce(&tokio::net::UdpSocket, SocketAddr) -> Poll<std::io::Result<usize>>,
+    ) -> Poll<std::io::Result<usize>> {
+        let newest = self.newest();
+        let sock = newest.as_deref().unwrap_or(self);
+        let target = sock.convert_addr_for_send(target)?;
+        let sent = {
+            let _open = sock.hold()?;
+            send(&sock.socket, target)
         };
-        let target = self.convert_addr_for_send(target)?;
-        self.socket
-            .poll_send_to(cx, buf, target)
-            .map(|r| self.sent(r))
+        sent.map(|r| sock.sent(r))
     }
 }

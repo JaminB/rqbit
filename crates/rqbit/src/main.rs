@@ -660,6 +660,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         }),
         bind_device_name: opts.bind_device_name.take(),
         way_out: None,
+        resolver: None,
         default_storage_factory: Some({
             fn wrap<S: StorageFactory + Clone>(s: S) -> impl StorageFactory {
                 #[cfg(feature = "debug_slow_disk")]

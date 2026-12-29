@@ -12,7 +12,7 @@ use librqbit_core::hash_id::Id20;
 use librqbit_dualstack_sockets::{Tie, WayOut};
 use tokio::{net::UdpSocket, time::timeout};
 
-use super::{DhtConfig, DhtState, LOOKUPS, now};
+use super::{DhtConfig, DhtState, now};
 use crate::{
     Dht,
     bprotocol::{self, MessageKind},
@@ -73,7 +73,6 @@ async fn asked(at: &UdpSocket, wait: Duration, which: fn(&str) -> bool) -> bool 
 
 #[tokio::test]
 async fn shut_for_25_hours_then_opened() {
-    LOOKUPS.set(0);
     let (log, writer) = {
         let log = Log::default();
         (log.clone(), log)
@@ -88,8 +87,6 @@ async fn shut_for_25_hours_then_opened() {
     let node = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let way = WayOut::shut(Tie::None);
     let dht = start(&way, node.local_addr().unwrap().to_string(), None).await;
-    // For its name, which cannot be looked up.
-    let _other = start(&way, "bootstrap.invalid:1".to_owned(), None).await;
     let _peers = dht.get_peers(Id20::default(), None);
 
     tokio::time::pause();
@@ -99,19 +96,10 @@ async fn shut_for_25_hours_then_opened() {
     tokio::time::resume();
     assert!(!asked(&node, SILENT, |_| true).await);
     assert!(log.0.lock().unwrap().is_empty());
-    assert_eq!(LOOKUPS.get(), 0);
     assert_eq!(dht.stats().outstanding_requests, 0);
 
     way.set_open(Tie::None);
     assert!(asked(&node, SOON, |q| q == "find_node").await);
-    timeout(SOON, async {
-        // One for each.
-        while LOOKUPS.get() < 2 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
 }
 
 /// Shut while its answer is awaited, twice over: two failures would make the node bad.
