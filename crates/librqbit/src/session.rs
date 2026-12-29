@@ -684,11 +684,9 @@ impl Session {
 
             let bind_device = match (opts.bind_device_name.as_ref(), opts.way_out.clone()) {
                 (Some(_), Some(_)) => bail!("way_out and bind_device_name exclude each other"),
-                #[cfg(windows)]
-                (Some(_), None) => {
+                (Some(_), None) if cfg!(windows) => {
                     bail!("bind_device_name is not supported on Windows: trackers over HTTP would go by any adapter")
                 }
-                #[cfg(not(windows))]
                 (Some(name), None) => Some(
                     BindDevice::new_from_name(name)
                         .with_context(|| format!("error creating bind device {name}"))?,

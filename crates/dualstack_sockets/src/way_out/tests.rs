@@ -204,7 +204,8 @@ async fn an_ipv6_destination_under_a_tie_is_refused() {
     }
 }
 
-/// By the option alone, without an address. Connecting a UDP socket sends nothing: the system only says by which address
+/// By the option alone, without an address. On Linux the system names the adapter; its choice of an address says nothing
+/// there. Connecting a UDP socket sends nothing: the system only says by which address
 /// it would. (192.0.2.1 is an address for documentation.)
 #[tokio::test]
 async fn the_option_alone_keeps_a_socket_off_another_adapter() {
@@ -221,6 +222,8 @@ async fn the_option_alone_keeps_a_socket_off_another_adapter() {
         }
         if tied {
             crate::adapter::tie_to(&sock, &name, is_v6).unwrap();
+            #[cfg(target_os = "linux")]
+            assert_eq!(sock.device().unwrap().unwrap(), name.as_bytes());
         }
         let to: SocketAddr = to.parse().unwrap();
         sock.connect(&to.into())?;
@@ -229,7 +232,9 @@ async fn the_option_alone_keeps_a_socket_off_another_adapter() {
     // The second one as the engine's sockets for both families.
     for (to, is_v6) in [("192.0.2.1:9", false), ("[::ffff:192.0.2.1]:9", true)] {
         let ordinary = local(to, is_v6, false).unwrap();
-        if let Ok(tied) = local(to, is_v6, true) {
+        if let Ok(tied) = local(to, is_v6, true)
+            && !cfg!(target_os = "linux")
+        {
             assert_ne!(tied, ordinary, "{to}");
         }
     }
