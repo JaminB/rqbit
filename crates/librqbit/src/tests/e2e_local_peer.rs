@@ -2212,14 +2212,17 @@ async fn a_peer_that_says_much_starts_few_looks() -> anyhow::Result<()> {
         .client(film.torrent.clone(), vec![], Default::default())
         .await?;
     let peer = Told::new(&film);
-    peer.has(0);
+    let live = c.t.live().context("not live")?;
+    let looks = || live.looks.load(SeqCst);
+    // The first ends the wait for the bitfield, whatever it is of.
+    peer.has(200);
     c.t.set_local_peer(Some(peer.clone()))?;
+    wait_for("the first look", 20, || looks() > 0).await?;
+    peer.has(0);
     wait_for("the first piece", 20, || {
         c.fetched().is_ok_and(|f| f.0 == film.piece as u64)
     })
     .await?;
-    let live = c.t.live().context("not live")?;
-    let looks = || live.looks.load(SeqCst);
     let have = |piece: u8| vec![4, 0, 0, 0, piece];
     for (what, message, starts) in [
         ("a piece we have", have(0), false),
