@@ -1,10 +1,11 @@
 use std::{
     future::poll_fn,
     io::IoSlice,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
+use dontfrag::UdpSocketExt;
 use network_interface::NetworkInterface;
 use tokio::time::timeout;
 
@@ -146,6 +147,25 @@ async fn no_adapter_or_no_such_address_is_a_mute_socket() {
             r => panic!("{tie:?}: {r:?}"),
         }
     }
+}
+
+/// As just after a VPN has come up, when its address may still refuse a socket.
+#[tokio::test]
+async fn a_socket_that_could_not_be_held_is_told() {
+    let Tie::Device { name, v6, seen, .. } = loopback(1) else {
+        unreachable!()
+    };
+    let way = WayOut::shut(Tie::Pending);
+    let (sock, at) = (socket(&way), listener());
+    let to = at.local_addr().unwrap();
+    assert_eq!(way.not_held(), 0);
+    let v4 = Ipv4Addr::new(192, 0, 2, 7);
+    way.set_open(Tie::Device { name, v4, v6, seen });
+    assert_all_shut(every_send(&sock, to).await);
+    assert_eq!((way.not_held(), way.gone()), (1, 0));
+    way.set_open(loopback(1));
+    assert_eq!(sock.send_to(b"ab", to).await.unwrap(), 2);
+    assert_eq!(way.not_held(), 1);
 }
 
 /// The loopback adapter, which every system has.
@@ -302,6 +322,63 @@ async fn a_new_address_of_the_adapter_is_taken() {
         .unwrap()
         .unwrap();
     assert_eq!(from.ip(), v4);
+}
+
+/// Also if a sender is first, while the receive loop still has the old socket. So are uTP's options. (macOS has 127.0.0.1
+/// only, where the first socket has the port.)
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn the_port_and_the_options_are_kept() {
+    let tie = |seen| {
+        let Tie::Device { name, v6, seen, .. } = loopback(seen) else {
+            unreachable!()
+        };
+        let v4 = Ipv4Addr::new(127, 0, 0, 2);
+        Tie::Device { name, v4, v6, seen }
+    };
+    let way = WayOut::shut(Tie::Pending);
+    let port = listener().local_addr().unwrap().port();
+    let device = BindDevice::from(way.clone()).dont_fragment();
+    let opts = BindOpts {
+        device: Some(&device),
+        ..Default::default()
+    };
+    // By the family of the socket, not by the one asked for.
+    let sock = UdpSocket::bind_udp((Ipv6Addr::UNSPECIFIED, port).into(), opts).unwrap();
+    let size = |sock: &UdpSocket| {
+        socket2::SockRef::from(sock.socket())
+            .recv_buffer_size()
+            .unwrap()
+    };
+    let before = size(&sock);
+    socket2::SockRef::from(sock.socket())
+        .set_recv_buffer_size(100_000)
+        .unwrap();
+    assert_ne!(size(&sock), before);
+    let sock = std::sync::Arc::new(sock);
+    let receive = tokio::spawn({
+        let sock = sock.clone();
+        async move { sock.recv_from(&mut [0; 9]).await.map(|r| r.0) }
+    });
+    let at = listener();
+    let to = at.local_addr().unwrap();
+    for seen in 1..5 {
+        way.set_open(tie(seen));
+        sock.send_to(b"ab", to).await.unwrap();
+        tokio::time::sleep(SILENT).await;
+        sock.send_to(b"ab", to).await.unwrap();
+        at.recv_from(&mut [0; 9]).await.unwrap();
+        let (_, from) = at.recv_from(&mut [0; 9]).await.unwrap();
+        assert_eq!(from, (Ipv4Addr::new(127, 0, 0, 2), port).into(), "{seen}");
+        let newest = sock.newest().unwrap();
+        assert_eq!(size(&newest), size(&sock));
+        assert!(newest.socket().dontfrag_v4().unwrap());
+    }
+    at.send_to(b"abc", (Ipv4Addr::new(127, 0, 0, 2), port))
+        .await
+        .unwrap();
+    let len = timeout(SOON, receive).await.unwrap().unwrap().unwrap();
+    assert_eq!(len, 3);
 }
 
 /// Nobody sends meanwhile, and the answer comes to the new socket.

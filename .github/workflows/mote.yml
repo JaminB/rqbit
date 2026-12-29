@@ -67,3 +67,5 @@ jobs:
         run: |
           [ "$RUNNER_OS" != macOS ] || ulimit -n 65536
           cargo test --locked -p librqbit --no-default-features --features rust-tls
+      - if: matrix.build == 'bridge' && runner.os == 'Linux'
+        run: bash .github/workflows/second-adapter.sh

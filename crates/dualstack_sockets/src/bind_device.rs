@@ -11,6 +11,7 @@ use std::str::FromStr;
 pub struct BindDevice {
     named: Option<String>,
     way: WayOut,
+    dont_fragment: bool,
 }
 
 impl BindDevice {
@@ -19,6 +20,7 @@ impl BindDevice {
         Ok(Self {
             named: Some(name.to_owned()),
             way: WayOut::open(Tie::None),
+            dont_fragment: false,
         })
     }
 
@@ -29,6 +31,18 @@ impl BindDevice {
 
     pub fn way(&self) -> &WayOut {
         &self.way
+    }
+
+    /// For uTP, which sets this only on the socket it is given first, and by the family that was asked for.
+    pub fn dont_fragment(self) -> Self {
+        Self {
+            dont_fragment: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn must_not_fragment(&self) -> bool {
+        self.dont_fragment
     }
 
     pub(crate) fn is_on(&self, nic: &network_interface::NetworkInterface) -> bool {
@@ -46,7 +60,11 @@ impl BindDevice {
 
 impl From<WayOut> for BindDevice {
     fn from(way: WayOut) -> Self {
-        Self { named: None, way }
+        Self {
+            named: None,
+            way,
+            dont_fragment: false,
+        }
     }
 }
 

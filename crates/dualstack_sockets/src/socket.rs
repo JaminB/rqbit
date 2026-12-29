@@ -3,12 +3,16 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, PoisonError, RwLock},
+    sync::{
+        Arc, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::Poll,
     time::Duration,
 };
 
-use socket2::{Domain, Socket};
+use dontfrag::UdpSocketExt;
+use socket2::{Domain, SockRef, Socket};
 use tracing::{debug, trace, warn};
 
 use crate::{
@@ -86,11 +90,13 @@ struct Again<S> {
     /// If it is not the first. Its lock is never asked for while the way out is held.
     newest: RwLock<Option<Arc<MaybeDualstackSocket<S>>>>,
     made: Arc<Made>,
+    /// The newest has another port than `addr`, and the receive loop has not tried again yet.
+    lost_port: AtomicBool,
 }
 
 impl<S> MaybeDualstackSocket<S> {
-    /// The one it was made with. What a UDP socket sends and receives after a new tie goes by another one, which has none of
-    /// the options set here.
+    /// The one it was made with. What a UDP socket sends and receives after a new tie goes by another one. Of the options
+    /// set here it takes over the size of the receive buffer alone.
     pub fn socket(&self) -> &S {
         &self.socket
     }
@@ -189,7 +195,10 @@ impl MaybeDualstackSocket<Socket> {
             let is_device = tie != Tie::None;
             match Self::bind_tied(at, opts, is_udp, Some(tie)) {
                 Err(e) if is_device && e.is_of_adapter() => {
-                    warn!("a socket could not be held to its adapter, so it sends nothing: {e:#}")
+                    warn!("a socket could not be held to its adapter, so it sends nothing: {e:#}");
+                    if let Some(device) = opts.device {
+                        device.way().count_not_held();
+                    }
                 }
                 r => return r,
             }
@@ -481,6 +490,7 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
             way: device.way().any(),
             newest: RwLock::new(None),
             made: Arc::new(made),
+            lost_port: AtomicBool::new(false),
         });
         Ok(sock)
     }
@@ -496,17 +506,27 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
 
         debug!(addr=?sock.bind_addr(), requested_addr=?addr, dualstack = sock.is_dualstack(), "listening on UDP");
 
-        Ok(Self {
+        let sock = Self {
             socket: tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(sock.socket))
                 .map_err(Error::TokioFromStd)?,
             addr_kind: sock.addr_kind,
             tied: sock.tied,
             again: None,
-        })
+        };
+        if opts.device.is_some_and(BindDevice::must_not_fragment) {
+            let set = match sock.bind_addr() {
+                SocketAddr::V4(_) => sock.socket.set_dontfrag_v4(true),
+                SocketAddr::V6(_) => sock.socket.set_dontfrag_v6(true),
+            };
+            if let Err(e) = set {
+                debug!("error setting don't fragment: {e:#}");
+            }
+        }
+        Ok(sock)
     }
 
     /// The socket for the tie of now, if it is not this one. Made here at most once for each number of the way out.
-    fn newest(&self) -> Option<Arc<Self>> {
+    pub(crate) fn newest(&self) -> Option<Arc<Self>> {
         let again = self.again.as_ref()?;
         let way = again.device.way();
         if again.made.number() == way.number() {
@@ -525,7 +545,10 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
                 *newest = None;
                 match self.make_again(again, &tie) {
                     Ok(sock) => *newest = Some(Arc::new(sock)),
-                    Err(e) => warn!("no socket for a new tie, so nothing is sent: {e:#}"),
+                    Err(e) => {
+                        warn!("no socket for a new tie, so nothing is sent: {e:#}");
+                        way.count_not_held();
+                    }
                 }
             }
             let sock = newest.as_deref().unwrap_or(self);
@@ -537,20 +560,60 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
     }
 
     fn make_again(&self, again: &Again<tokio::net::UdpSocket>, tie: &Tie) -> crate::Result<Self> {
-        let make = |port| {
-            let opts = BindOpts {
-                request_dualstack: again.request_dualstack,
-                reuseport: again.reuseport,
-                device: Some(&again.device),
-            };
-            let addr = SocketAddr::new(again.addr.ip(), port);
-            Self::bind_udp_as(addr, opts, Some(tie.clone()))
-        };
-        match make(again.addr.port()) {
-            // The first one has the port, or another program by now.
-            Err(Error::Bind(_)) if again.addr.port() != 0 => make(0),
-            r => r,
+        let made = self.make_at(again.addr.port(), again, tie);
+        // The first one has the port, or the last one while somebody still uses it, or another program.
+        let is_lost = matches!(made, Err(Error::Bind(_))) && again.addr.port() != 0;
+        again.lost_port.store(is_lost, Relaxed);
+        if is_lost {
+            return self.make_at(0, again, tie);
         }
+        made
+    }
+
+    fn make_at(
+        &self,
+        port: u16,
+        again: &Again<tokio::net::UdpSocket>,
+        tie: &Tie,
+    ) -> crate::Result<Self> {
+        let opts = BindOpts {
+            request_dualstack: again.request_dualstack,
+            reuseport: again.reuseport,
+            device: Some(&again.device),
+        };
+        let addr = SocketAddr::new(again.addr.ip(), port);
+        let sock = Self::bind_udp_as(addr, opts, Some(tie.clone()))?;
+        // uTP makes it larger. Linux says twice what was asked for.
+        let twice = if cfg!(any(target_os = "linux", target_os = "android")) {
+            2
+        } else {
+            1
+        };
+        let size = SockRef::from(&self.socket).recv_buffer_size();
+        if let Err(e) =
+            size.and_then(|size| SockRef::from(&sock.socket).set_recv_buffer_size(size / twice))
+        {
+            debug!("error setting the receive buffer again: {e:#}");
+        }
+        Ok(sock)
+    }
+
+    /// Once for each new socket, by the receive loop: it was the last to let go of the old one.
+    fn retake_port(&self) -> Option<Arc<Self>> {
+        let again = self.again.as_ref()?;
+        if !again.lost_port.swap(false, Relaxed) {
+            return None;
+        }
+        let mut newest = again.newest.write().unwrap_or_else(PoisonError::into_inner);
+        let (number, tie) = again.device.way().number_and_tie();
+        if again.made.number() != number {
+            return None;
+        }
+        let sock = self.make_at(again.addr.port(), again, &tie).ok()?;
+        let tied = sock.tied.clone().filter(|t| t.is_held_as(&tie))?;
+        again.made.set(number, tied);
+        *newest = Some(Arc::new(sock));
+        newest.clone()
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
@@ -570,6 +633,7 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
             // Before the socket is chosen: a change since then ends the wait on it.
             let n = way.number();
             let newest = self.newest();
+            let newest = self.retake_port().or(newest);
             let sock = newest.as_deref().unwrap_or(self);
             match (
                 way.race(n, sock.socket.recv_from(buf)).await,

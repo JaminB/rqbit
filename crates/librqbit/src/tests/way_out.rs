@@ -494,6 +494,97 @@ impl crate::Resolve for Names {
     }
 }
 
+/// `n1.invalid` is 192.0.2.1, and so on: addresses for documentation, where nobody is.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct Numbers;
+
+#[cfg(target_os = "linux")]
+impl crate::Resolve for Numbers {
+    fn resolve(
+        &self,
+        name: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<std::net::IpAddr>>> + Send>>
+    {
+        let last = name.as_bytes()[1] - b'0';
+        Box::pin(async move { Ok(vec![Ipv4Addr::new(192, 0, 2, last).into()]) })
+    }
+}
+
+/// For a runner of GitHub's: it takes an adapter `mote0` away and makes it anew. `second-adapter.sh` makes it, listens
+/// to all adapters and judges what it heard.
+#[cfg(target_os = "linux")]
+#[ignore = "needs a second adapter and root"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_held_to_a_second_adapter() {
+    let tie = |last, seen| Tie::Device {
+        name: "mote0".into(),
+        v4: Ipv4Addr::new(10, 77, 0, last),
+        v6: None,
+        seen,
+    };
+    let sudo_ip = |args: &str| {
+        let status = std::process::Command::new("sudo")
+            .arg("ip")
+            .args(args.split(' '))
+            .status();
+        assert!(status.unwrap().success(), "{args}");
+    };
+    let files = create_default_random_dir_with_torrents(1, 65536, Some("way_out"));
+    let options = CreateTorrentOptions {
+        trackers: vec![
+            "udp://n1.invalid:6969".into(),
+            "http://n2.invalid/announce".into(),
+        ],
+        ..Default::default()
+    };
+    let torrent = create_torrent(files.path(), options, &BlockingSpawner::new(1))
+        .await
+        .unwrap();
+    let way = WayOut::shut(Tie::Pending);
+    let dir = TempDir::with_prefix("way_out").unwrap();
+    let options = SessionOptions {
+        dht: Some(DhtSessionConfig {
+            bootstrap_addrs: Some(vec!["n3.invalid:6881".into()]),
+            port: None,
+            persistence: None,
+        }),
+        disable_local_service_discovery: true,
+        way_out: Some(way.clone()),
+        resolver: Some(Arc::new(Numbers)),
+        ..Default::default()
+    };
+    let session = Session::new_with_opts(dir.path().to_owned(), options)
+        .await
+        .unwrap();
+    let options = AddTorrentOptions {
+        initial_peers: Some(vec!["192.0.2.4:6881".parse().unwrap()]),
+        ..Default::default()
+    };
+    let torrent = AddTorrent::from_bytes(torrent.as_bytes().unwrap());
+    session.add_torrent(torrent, Some(options)).await.unwrap();
+
+    way.set_open(tie(2, 1));
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!((way.gone(), way.not_held()), (0, 0));
+    // While it still counts as open.
+    sudo_ip("link del mote0");
+    timeout(Duration::from_secs(60), async {
+        while way.gone() == 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sudo_ip("link add mote0 type dummy");
+    sudo_ip("addr add 10.77.0.3/24 dev mote0");
+    sudo_ip("link set mote0 up");
+    way.set_open(tie(3, 2));
+    sleep(Duration::from_secs(10)).await;
+    assert_eq!(way.not_held(), 0);
+    session.stop().await;
+}
+
 /// None of them exists, so no other resolver finds them.
 async fn names_are_asked_of(names: Arc<Names>) {
     let world = World::new().await;

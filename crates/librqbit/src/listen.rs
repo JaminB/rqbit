@@ -150,7 +150,9 @@ impl ListenerOptions {
             let bind_result = UtpSocketUdp::new_udp_with_opts(
                 listen_addr,
                 utp_opts,
-                UtpSocketUdpOpts { bind_device },
+                UtpSocketUdpOpts {
+                    bind_device: bind_device.cloned().map(BindDevice::dont_fragment).as_ref(),
+                },
             )
             .await;
             match bind_result {

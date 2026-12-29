@@ -44,6 +44,7 @@ pub(crate) struct State {
     tie: Tie,
     aside: u64,
     gone: u64,
+    not_held: u64,
 }
 
 impl State {
@@ -73,6 +74,7 @@ impl WayOut {
             tie,
             aside: 0,
             gone: 0,
+            not_held: 0,
         };
         Self(Arc::new(watch::Sender::new(state)))
     }
@@ -132,12 +134,22 @@ impl WayOut {
         self.0.borrow().gone
     }
 
+    /// How many sockets could not be held to the adapter of a tie, or not be made for one. Each sends nothing until the next
+    /// change. An address may refuse a socket for a moment just after its adapter came up.
+    pub fn not_held(&self) -> u64 {
+        self.0.borrow().not_held
+    }
+
     pub(crate) fn count_aside(&self) {
         self.count(|s| s.aside += 1);
     }
 
     pub(crate) fn count_gone(&self) {
         self.count(|s| s.gone += 1);
+    }
+
+    pub(crate) fn count_not_held(&self) {
+        self.count(|s| s.not_held += 1);
     }
 
     /// Nobody who waits for a change is woken.
