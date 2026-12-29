@@ -2237,9 +2237,10 @@ async fn a_peer_that_says_much_starts_few_looks() -> anyhow::Result<()> {
         }
         let (n, windows) = (looks() - before, start.elapsed().as_millis() / 200);
         let windows = if starts { windows + 1 } else { 0 };
-        // One more by the timer.
+        // And those by the timer.
+        let timer = start.elapsed().as_secs() / 5 + 1;
         ensure!(
-            n as u128 <= windows + 1,
+            n as u128 <= windows + u128::from(timer),
             "{what}: {n} looks in {windows} windows"
         );
         ensure!(!starts || n > 1, "{what}: {n} looks");
