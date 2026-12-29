@@ -110,6 +110,7 @@ async fn shut_for_25_hours_then_opened() {
 /// (Names of HTTP trackers are looked up by `reqwest`, which takes no resolver of ours yet.)
 #[tokio::test]
 async fn shut_means_no_lookup() {
+    LOOKUPS.set(0);
     let way = WayOut::shut(Tie::None);
     announce(&way, &["udp://tracker.invalid:1".to_owned()]).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -136,22 +137,29 @@ async fn a_request_under_way_is_dropped_at_a_change() {
     let end = timeout(SOON, asked.read(&mut [0; 4096])).await.unwrap();
     assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
     assert!(timeout(SILENT, http.accept()).await.is_err());
-    // It had no answer, so it is made again at once.
+    // It had no answer, so it is made again at once, but only one time.
     way.set_open(Tie::None);
     timeout(SOON, http.accept()).await.unwrap().unwrap();
+    way.set_shut();
+    way.set_open(Tie::None);
+    assert!(timeout(SILENT, http.accept()).await.is_err());
 }
 
-/// Of a tracker that answers, and of one that says no.
+/// Of a tracker that answers, of one that says no, and with an empty answer of one that takes its time.
 fn count_http(tracker: TcpListener, answer: &'static str) -> Arc<AtomicUsize> {
     let times = Arc::new(AtomicUsize::new(0));
     tokio::spawn({
         let times = times.clone();
         async move {
+            let mut slow = vec![];
             loop {
                 let (mut asked, _) = tracker.accept().await.unwrap();
                 let _ = asked.read(&mut [0; 4096]).await;
                 times.fetch_add(1, SeqCst);
                 let _ = asked.write_all(answer.as_bytes()).await;
+                if answer.is_empty() {
+                    slow.push(asked);
+                }
             }
         }
     });
@@ -192,7 +200,7 @@ async fn many_openings_are_no_many_announces() {
     const YES: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nd8:intervali1800e12:min intervali1800e5:peers0:e";
     const NO: &str = "HTTP/1.1 503 No\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     let (mut trackers, mut counts) = (vec![], vec![]);
-    for answer in [YES, NO] {
+    for answer in [YES, NO, ""] {
         let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         trackers.push(format!("http://{}/a", http.local_addr().unwrap()));
         counts.push(count_http(http, answer));

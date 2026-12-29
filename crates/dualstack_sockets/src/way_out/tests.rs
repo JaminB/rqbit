@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use network_interface::NetworkInterface;
 use tokio::time::timeout;
 
 use crate::{
@@ -268,7 +269,19 @@ async fn a_join_that_failed_is_tried_again() {
     )
     .await
     .unwrap();
-    let mut nics = vec![];
+    // The loopback adapter is up, and another one is not.
+    let mut nics = sock.nics().to_vec();
+    nics.retain(|nic| nic.addr.iter().any(|a| a.ip().is_loopback()));
+    assert!(!nics.is_empty());
+    nics.push(NetworkInterface::new_afinet(
+        "not up",
+        Ipv4Addr::new(10, 255, 255, 1),
+        None,
+        None,
+        99_999,
+        false,
+    ));
+    JOINS.set(0);
     sock.swap_nics(&mut nics);
     way.set_open(Tie::None);
     let mut buf = [0; 9];

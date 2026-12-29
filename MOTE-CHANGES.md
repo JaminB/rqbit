@@ -84,7 +84,11 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
   made with and sends nothing while the way out has another one. Held to a certain adapter are so far only what
   upstream's `bind_device_name` could hold: nothing on Windows and macOS, where such a socket stays mute. Trackers over HTTP and
   the proxy are not asked under such a tie: `proxy_url` under a tie finds no peer and says nothing.
-- A tracker is announced to at once at an opening, unless it answered less than a minute ago: then when the minute is over.
+- At an opening each torrent announces to each of its trackers at once, unless that tracker answered it less than a minute
+  ago: then when the minute is over. An announce without an answer is repeated at once one time; the next within the same
+  minute waits for the minute too.
+- A joined group is not left at a shut: the system may still tell the local router of it. Local discovery's searches and
+  answers are not sent.
 - A torrent from a web address is refused while it is shut, and so is a session with a blocklist or an allowlist from one.
 - `bind_device_name` works as before, and not together with `way_out`.
 - A magnet added while it is shut waits for its peers without an end: its caller needs a way to give up.
