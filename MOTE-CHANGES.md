@@ -46,6 +46,8 @@ In short:
 - A new stream is noted before the peers that were let go are called back. The other way round, with
   upload off and nothing selected missing, a peer could be let go again in between, and a read waited
   for what only that peer has until another stream opened.
+- A peer that had nothing for us is asked at once when it says it has more (a Have or a Bitfield), and one we stayed connected
+  to is asked at once when a selection or a stream needs it. Upstream such a peer looks again only every 5 seconds.
 - `accepted_bytes`, for a torrent and for each peer: the bytes used, without those that came twice.
 
 - On Android only, the session's HTTP client checks certificates against Mozilla's roots
@@ -54,7 +56,7 @@ In short:
   Certificates are checked in full. The roots are as new as the build: one added or withdrawn on the
   device is not seen. Other platforms build the same client as before.
 
-With no stream waiting and no local peer, downloads behave as upstream.
+With no stream waiting and no local peer, downloads behave as upstream, but for those shorter waits.
 
 ## The socket crate
 

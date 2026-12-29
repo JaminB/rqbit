@@ -987,6 +987,8 @@ impl TorrentStateLive {
         // table under the state lock is the reverse order, and the two deadlock.
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
+            // Those still connected.
+            self.notify_new_pieces();
         }
         Ok(())
     }
@@ -1948,6 +1950,8 @@ impl PeerHandler {
         };
 
         loop {
+            // Taken before the look, so that nothing told in between is lost.
+            let needed_notify = self.state.new_pieces_notify.notified();
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
@@ -1969,9 +1973,8 @@ impl PeerHandler {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
                 } else {
-                    // TODO: wait for a notification of interest, e.g. update of selected files or new streams or change
-                    // in peer interest.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    // A read that starts waiting and a new selection of files are told, a change in peer interest is not.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), needed_notify).await;
                     continue;
                 }
             }
@@ -1981,6 +1984,8 @@ impl PeerHandler {
 
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
+            // What this peer has may be the reason there is nothing: a Have or a Bitfield ends the wait too.
+            let has_more_notify = self.on_bitfield_notify.notified();
             let acquired = match switch_to.take() {
                 Some(w) => Some((w, true)),
                 None => self.acquire_next_piece()?,
@@ -2003,7 +2008,13 @@ impl PeerHandler {
                         // Half of default rw timeout not to race with it.
                         Duration::from_secs(5)
                     };
-                    match aframe!(tokio::time::timeout(retry, new_piece_notify)).await {
+                    let told = async {
+                        tokio::select! {
+                            _ = new_piece_notify => {}
+                            _ = has_more_notify => {}
+                        }
+                    };
+                    match aframe!(tokio::time::timeout(retry, told)).await {
                         Ok(()) => debug!("woken up, new pieces might be available"),
                         Err(_) => debug!("woken up by sleep timer"),
                     }
