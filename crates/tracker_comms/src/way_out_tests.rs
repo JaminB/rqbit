@@ -31,7 +31,7 @@ struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Log {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(buf)
+        Write::write(&mut *self.0.lock().unwrap(), buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
