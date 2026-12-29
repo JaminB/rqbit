@@ -11,7 +11,9 @@ use std::{
 
 /// Asked instead of the system, whose resolver goes by any adapter it likes.
 pub trait Resolve: Debug + Send + Sync + 'static {
-    /// `name` is never an address.
+    /// `name` is never an address. It must end, with an error if need be: nobody here gives up waiting. It may be dropped at
+    /// any time, and must not ask the system itself under a tie. The addresses are used as they are: leave out private and
+    /// loopback ones if a tracker may not name them.
     fn resolve(&self, name: &str) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send>>;
 }
 
@@ -75,35 +77,55 @@ mod tests {
         }
     }
 
-    /// Else a name could be looked up past the caller's resolver.
+    /// Else a name could be looked up past the caller's resolver. A client of `reqwest` looks names up itself.
     #[test]
     fn the_system_is_asked_here_only() {
-        fn walk(dir: &Path, found: &mut Vec<String>) {
+        fn walk(dir: &Path, calls: &[&str], found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 if path.is_dir() {
-                    if path
-                        .file_name()
-                        .is_none_or(|n| n != "target" && n != "tests")
-                    {
-                        walk(&path, found);
+                    if name != "target" && name != "tests" {
+                        walk(&path, calls, found);
                     }
-                } else if path.extension().is_some_and(|e| e == "rs") {
+                } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    if ["lookup_host(", "to_socket_addrs(", "getaddrinfo"]
-                        .iter()
-                        .any(|call| text.contains(call))
-                    {
-                        found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                    let text = text.split("\nmod tests {").next().unwrap();
+                    if calls.iter().any(|call| text.contains(call)) {
+                        found.push(name);
                     }
                 }
             }
         }
-        let mut found = vec![];
-        walk(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
-            &mut found,
+        let having = |calls: &[&str]| {
+            let mut found = vec![];
+            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            walk(&crates, calls, &mut found);
+            found.sort();
+            found
+        };
+        let lookups = ["lookup_host(", "to_socket_addrs(", "getaddrinfo"];
+        assert_eq!(having(&lookups), ["resolve.rs"]);
+        let clients = [
+            "reqwest::Client::",
+            "reqwest::ClientBuilder",
+            "reqwest::get(",
+            "use reqwest::Client",
+            "use reqwest::{",
+        ];
+        // The session's; that of `rqbit`'s own API; of `upnp-serve`, no session's traffic; of `upnp`, only under `Tie::None`.
+        let allowed = [
+            "http_client.rs",
+            "http_api_client.rs",
+            "content_directory.rs",
+            "lib.rs",
+        ];
+        let found = having(&clients);
+        assert!(
+            found.iter().all(|f| allowed.contains(&f.as_str())),
+            "{found:?}"
         );
-        assert_eq!(found, ["resolve.rs"]);
+        // `lib.rs` is that of `upnp` alone.
+        assert_eq!(found.iter().filter(|f| *f == "lib.rs").count(), 1);
     }
 }

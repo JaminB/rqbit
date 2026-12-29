@@ -23,6 +23,8 @@ tracing = "0.1.41"
 network-interface = { version = "2" }
 futures = "0.3.31"
 libc = "0.2.174"
+# Added by JaminB, 2026: for uTP on each new socket, as `librqbit-utp` itself does it on the first.
+dontfrag = { version = "1.0.1", features = ["tokio"] }
 
 # Added by JaminB, 2026: to hold a socket to an adapter.
 [target.'cfg(windows)'.dependencies]

@@ -1569,6 +1569,8 @@ impl PeerHandler {
             if cfg!(feature = "_disable_reconnect_test") {
                 return Ok(());
             }
+            let way = self.state.shared.connector.way().clone();
+            let n = way.number();
             self.state.clone().spawn(
                 debug_span!(
                     parent: self.state.shared.span.clone(),
@@ -1579,7 +1581,8 @@ impl PeerHandler {
                 format!("[{}][addr={}]wait_for_peer", self.state.shared.id, handle),
                 async move {
                     trace!("waiting to reconnect again");
-                    tokio::time::sleep(dur).await;
+                    // Its failure may have been that of an adapter: a change of the way out ends the wait.
+                    let _ = way.race(n, tokio::time::sleep(dur)).await;
                     trace!("finished waiting");
                     let should_requeue = self
                         .state
