@@ -240,7 +240,10 @@ async fn a_shut_session_sends_nothing(proxy: bool, restored: bool) {
     .await
     .unwrap_or_else(|_| panic!("{:?}", world.heard()));
     if proxy {
-        assert_eq!((world.http_tracker.times(), world.peer.times()), (0, 0));
+        // Time enough for whatever would go beside it.
+        sleep(Duration::from_secs(3)).await;
+        let beside = world.heard().into_iter().filter(|h| h.0 != "SOCKS server");
+        assert_eq!(beside.map(|h| h.1).sum::<usize>(), 0, "{:?}", world.heard());
     }
     session.stop().await;
 }

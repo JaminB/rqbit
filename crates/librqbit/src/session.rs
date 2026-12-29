@@ -210,8 +210,6 @@ fn not_built<T>(option: &str, feature: &str) -> anyhow::Result<T> {
     bail!("{option} is set, but librqbit was built without its feature `{feature}`")
 }
 
-/// Before anything of the session starts. (`only_files_regex` comes with a torrent: refused as it
-/// is added.)
 /// They do not go through the proxy, so they would show our own address. `proxy_url` with one of them is an error, never
 /// a session that does without it in silence.
 fn refuse_what_goes_beside_the_proxy(opts: &SessionOptions) -> anyhow::Result<()> {
@@ -232,6 +230,8 @@ fn refuse_what_goes_beside_the_proxy(opts: &SessionOptions) -> anyhow::Result<()
     }
 }
 
+/// Before anything of the session starts. (`only_files_regex` comes with a torrent: refused as it
+/// is added.)
 fn refuse_what_is_not_built(opts: &SessionOptions) -> anyhow::Result<()> {
     let listen = opts.listen.as_ref();
     let asked = [
@@ -814,7 +814,13 @@ impl Session {
 
             let reqwest_client = {
                 let builder = if let Some(proxy_url) = proxy_url {
-                    let proxy = reqwest::Proxy::all(proxy_url)
+                    // Whichever was asked for, no tracker's name is looked up beside the proxy.
+                    let mut proxy_url =
+                        url::Url::parse(proxy_url).context("error parsing the proxy URL")?;
+                    if proxy_url.set_scheme("socks5h").is_err() {
+                        bail!("error setting the scheme of the proxy URL");
+                    }
+                    let proxy = reqwest::Proxy::all(proxy_url.as_str())
                         .context("error creating socks5 proxy for HTTP")?;
                     reqwest::Client::builder().proxy(proxy)
                 } else {

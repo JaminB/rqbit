@@ -81,7 +81,7 @@ async fn a_bad_proxy_address_names_no_login() {
     }
 }
 
-/// A SOCKS5 server that wants a login and tells the login and whom it was asked for.
+/// A SOCKS5 server that wants a login and tells the login and whom it was asked for. Every name is 127.0.0.1 to it.
 async fn socks() -> (String, mpsc::UnboundedReceiver<(String, String)>) {
     async fn serve(mut from: TcpStream, tx: mpsc::UnboundedSender<(String, String)>) -> Option<()> {
         let n = from.read_u16().await.ok()? & 0xff;
@@ -98,12 +98,17 @@ async fn socks() -> (String, mpsc::UnboundedReceiver<(String, String)>) {
         from.write_all(&[1, 0]).await.ok()?;
         let mut head = [0; 4];
         from.read_exact(&mut head).await.ok()?;
-        assert_eq!(head[3], 1, "an IPv4 address");
-        let ip = Ipv4Addr::from(from.read_u32().await.ok()?);
+        let host = if head[3] == 1 {
+            Ipv4Addr::from(from.read_u32().await.ok()?).to_string()
+        } else {
+            assert_eq!(head[3], 3, "an IPv4 address or a name");
+            let mut name = vec![0; from.read_u8().await.ok()?.into()];
+            from.read_exact(&mut name).await.ok()?;
+            String::from_utf8(name).unwrap()
+        };
         let port = from.read_u16().await.ok()?;
-        let to = (ip, port);
-        tx.send((login.join(" "), format!("{ip}:{port}"))).ok()?;
-        let mut to = TcpStream::connect(to).await.ok()?;
+        tx.send((login.join(" "), format!("{host}:{port}"))).ok()?;
+        let mut to = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
         from.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
         tokio::io::copy_bidirectional(&mut from, &mut to)
             .await
@@ -121,6 +126,44 @@ async fn socks() -> (String, mpsc::UnboundedReceiver<(String, String)>) {
     (addr, rx)
 }
 
+async fn torrent(trackers: Vec<String>) -> Vec<u8> {
+    let files = create_default_random_dir_with_torrents(1, 65536, Some("proxy"));
+    let options = CreateTorrentOptions {
+        trackers,
+        ..Default::default()
+    };
+    create_torrent(files.path(), options, &BlockingSpawner::new(1))
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap()
+        .to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_is_looked_up_at_the_proxy() {
+    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let tracker = format!("tracker.invalid:{}", http.local_addr().unwrap().port());
+    let torrent = torrent(vec![format!("http://{tracker}/announce")]).await;
+    // `Socks5`: the scheme is read without regard to case.
+    for scheme in ["socks5", "socks5h", "Socks5"] {
+        let (proxy, mut asked) = socks().await;
+        let dir = TempDir::with_prefix("proxy").unwrap();
+        let options = behind(&format!("{scheme}://a:b@{proxy}"));
+        let session = Session::new_with_opts(dir.path().into(), options)
+            .await
+            .unwrap();
+        session
+            .add_torrent(AddTorrent::from_bytes(torrent.clone()), None)
+            .await
+            .unwrap();
+        let (_, to) = timeout(SOON, asked.recv()).await.unwrap().unwrap();
+        assert_eq!(to, tracker);
+        timeout(SOON, http.accept()).await.unwrap().unwrap();
+        session.stop().await;
+    }
+}
+
 /// An added one, and one restored from the session's own store.
 #[tokio::test(flavor = "multi_thread")]
 async fn trackers_behind_a_proxy() {
@@ -128,19 +171,11 @@ async fn trackers_behind_a_proxy() {
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let http_addr = http.local_addr().unwrap().to_string();
-    let files = create_default_random_dir_with_torrents(1, 65536, Some("proxy"));
-    let options = CreateTorrentOptions {
-        trackers: vec![
-            format!("udp://{}", udp.local_addr().unwrap()),
-            format!("http://{http_addr}/announce"),
-        ],
-        ..Default::default()
-    };
-    let torrent = create_torrent(files.path(), options, &BlockingSpawner::new(1))
-        .await
-        .unwrap()
-        .as_bytes()
-        .unwrap();
+    let torrent = torrent(vec![
+        format!("udp://{}", udp.local_addr().unwrap()),
+        format!("http://{http_addr}/announce"),
+    ])
+    .await;
     let (proxy, mut asked) = socks().await;
     let dir = TempDir::with_prefix("proxy").unwrap();
     let session = async || -> Arc<Session> {

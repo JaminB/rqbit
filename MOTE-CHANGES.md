@@ -96,7 +96,9 @@ Without `way_out` nothing is asked or waited for. Changed for this: `crates/dht`
 
 With `proxy_url` a session refuses a DHT, a listener and local service discovery as it is made, since none of them goes through
 the proxy. It has no socket for UDP trackers and does not ask them. (`rqbit --socks-url` and the desktop app therefore need
-those switched off too.) The login in the address is percent-decoded, and no error or log names the address.
+those switched off too.) The login in the address is percent-decoded. Names of
+trackers are looked up at the proxy, with `socks5://` as with `socks5h://`. No error or log of the engine names the address;
+the debug log of `reqwest` names it, never the login.
 
 ## Features that can be left out
 

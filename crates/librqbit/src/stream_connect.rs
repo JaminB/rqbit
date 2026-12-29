@@ -82,7 +82,7 @@ impl std::fmt::Debug for SocksProxyConfig {
 }
 
 impl SocksProxyConfig {
-    /// socks5h:// resolves hostnames via the proxy; socks5:// resolves them locally.
+    /// `socks5h` and `socks5` are the same here: names of trackers are looked up at the proxy with both.
     pub fn parse(url: &str) -> anyhow::Result<Self> {
         let url = ::url::Url::parse(url).context("invalid proxy URL")?;
         match url.scheme() {
