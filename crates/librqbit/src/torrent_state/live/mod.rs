@@ -223,6 +223,10 @@ pub struct TorrentStateLive {
         ChunkInfo,
     )>,
     ratelimits: Limits,
+
+    // How often a requester looked for a piece.
+    #[cfg(test)]
+    pub(crate) looks: std::sync::atomic::AtomicUsize,
 }
 
 impl TorrentStateLive {
@@ -366,6 +370,8 @@ impl TorrentStateLive {
                 .collect(),
             ratelimit_upload_tx,
             ratelimits,
+            #[cfg(test)]
+            looks: Default::default(),
         });
 
         state.spawn(
@@ -1176,6 +1182,10 @@ impl TorrentStateLive {
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
+// A look for a piece walks all queued ones under the torrent's write lock: what a peer says it has
+// starts one at most this often.
+const HAS_MORE_EVERY: Duration = Duration::from_millis(200);
+
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
@@ -1629,6 +1639,8 @@ impl PeerHandler {
     /// Returns the piece index to download, or None if no pieces are available.
     /// The bool is true when the peer helps with the piece (walk its chunks backward).
     fn acquire_next_piece(&self) -> crate::Result<Option<(ValidPieceIndex, bool)>> {
+        #[cfg(test)]
+        self.state.looks.fetch_add(1, Ordering::Relaxed);
         if self.is_choked() {
             debug!("we are choked, can't acquire piece");
             return Ok(None);
@@ -1930,6 +1942,8 @@ impl PeerHandler {
         let handle = self.addr;
         // A waited piece to help next, chosen between chunks of a piece of our own.
         let mut switch_to: Option<ValidPieceIndex> = None;
+        // Not before this does a Have or a Bitfield start a look.
+        let mut has_more_from = tokio::time::Instant::now();
         self.wait_for_bitfield().await;
 
         let mut update_interest = {
@@ -2008,10 +2022,16 @@ impl PeerHandler {
                         // Half of default rw timeout not to race with it.
                         Duration::from_secs(5)
                     };
+                    // One that comes too soon waits for its time, and the look then sees all told by then.
+                    let has_more = async {
+                        has_more_notify.await;
+                        tokio::time::sleep_until(has_more_from).await;
+                        has_more_from = tokio::time::Instant::now() + HAS_MORE_EVERY;
+                    };
                     let told = async {
                         tokio::select! {
                             _ = new_piece_notify => {}
-                            _ = has_more_notify => {}
+                            _ = has_more => {}
                         }
                     };
                     match aframe!(tokio::time::timeout(retry, told)).await {

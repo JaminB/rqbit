@@ -2201,3 +2201,51 @@ async fn a_connected_peer_is_asked_at_once_when_something_is_needed() -> anyhow:
     }
     Ok(())
 }
+
+/// However often a peer says what it has, that starts a look for a piece only every 200 ms, and the last it said is
+/// not lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_says_much_starts_few_looks() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(4 * 32, 32).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let peer = Told::new(&film);
+    peer.has(0);
+    c.t.set_local_peer(Some(peer.clone()))?;
+    wait_for("the first piece", 20, || {
+        c.fetched().is_ok_and(|f| f.0 == film.piece as u64)
+    })
+    .await?;
+    let live = c.t.live().context("not live")?;
+    let looks = || live.looks.load(SeqCst);
+    let have = |piece: u8| vec![4, 0, 0, 0, piece];
+    for (what, message) in [
+        ("a piece we have", have(0)),
+        ("a piece out of range", have(200)),
+        ("a bitfield", vec![5, 0x80]),
+    ] {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (before, start) = (looks(), Instant::now());
+        for _ in 0..200 {
+            peer.say.send_modify(|s| s.push(message.clone()));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (n, windows) = (looks() - before, start.elapsed().as_millis() / 200);
+        // The first at once, and one by the timer.
+        ensure!(
+            n as u128 <= windows + 2,
+            "{what}: {n} looks in {windows} windows"
+        );
+        ensure!(n > 0, "{what}: no look");
+    }
+    // Right after the last look, so it has to wait for its time.
+    peer.say.send_modify(|s| s.push(vec![5, 0xf0]));
+    wait_for("the last it said", SOON.as_secs(), || {
+        c.fetched().is_ok_and(|f| f.0 == 4 * film.piece as u64)
+    })
+    .await?;
+    c.session.stop().await;
+    Ok(())
+}
