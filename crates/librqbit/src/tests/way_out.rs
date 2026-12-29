@@ -443,7 +443,7 @@ async fn listening(
     world: &World,
     way: &WayOut,
     initial_peers: Vec<SocketAddr>,
-) -> (Arc<Session>, crate::ManagedTorrentHandle) {
+) -> (Arc<Session>, crate::torrent_state::ManagedTorrentHandle) {
     let options = SessionOptions {
         dht: None,
         disable_local_service_discovery: true,
