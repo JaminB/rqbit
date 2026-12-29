@@ -223,6 +223,10 @@ pub struct TorrentStateLive {
         ChunkInfo,
     )>,
     ratelimits: Limits,
+
+    // How often a requester looked for a piece.
+    #[cfg(test)]
+    pub(crate) looks: std::sync::atomic::AtomicUsize,
 }
 
 impl TorrentStateLive {
@@ -366,6 +370,8 @@ impl TorrentStateLive {
                 .collect(),
             ratelimit_upload_tx,
             ratelimits,
+            #[cfg(test)]
+            looks: Default::default(),
         });
 
         state.spawn(
@@ -987,6 +993,8 @@ impl TorrentStateLive {
         // table under the state lock is the reverse order, and the two deadlock.
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
+            // Those still connected.
+            self.notify_new_pieces();
         }
         Ok(())
     }
@@ -1173,6 +1181,10 @@ impl TorrentStateLive {
 }
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
+
+// A look for a piece walks all queued ones under the torrent's write lock: what a peer says it has
+// starts one at most this often.
+const HAS_MORE_EVERY: Duration = Duration::from_millis(200);
 
 struct PeerFlowControl {
     i_am_choked: bool,
@@ -1627,6 +1639,8 @@ impl PeerHandler {
     /// Returns the piece index to download, or None if no pieces are available.
     /// The bool is true when the peer helps with the piece (walk its chunks backward).
     fn acquire_next_piece(&self) -> crate::Result<Option<(ValidPieceIndex, bool)>> {
+        #[cfg(test)]
+        self.state.looks.fetch_add(1, Ordering::Relaxed);
         if self.is_choked() {
             debug!("we are choked, can't acquire piece");
             return Ok(None);
@@ -1768,12 +1782,14 @@ impl PeerHandler {
     }
 
     fn on_have(&self, have: u32) {
-        self.state
+        let first = self
+            .state
             .peers
             .with_live_mut(self.addr, "on_have", |live| {
                 // If bitfield wasn't allocated yet, let's do it. Some clients start empty so they never
                 // send bitfields.
-                if live.bitfield.is_empty() {
+                let first = live.bitfield.is_empty();
+                if first {
                     live.bitfield = make_piece_bitfield(&self.state.lengths);
                 }
                 match live.bitfield.get_mut(have as usize) {
@@ -1786,7 +1802,7 @@ impl PeerHandler {
                             "received have {} out of range",
                             have
                         );
-                        return;
+                        return first;
                     }
                 };
                 trace!("updated bitfield with have={}", have);
@@ -1796,8 +1812,22 @@ impl PeerHandler {
                 if live.seeder {
                     debug!("peer has full torrent");
                 }
+                first
             });
-        self.on_bitfield_notify.notify_waiters();
+        // The first ends wait_for_bitfield. After that a piece we have, or none of the torrent, is nothing to look for.
+        let wanted = self
+            .state
+            .lengths
+            .validate_piece_index(have)
+            .is_some_and(|p| {
+                self.state
+                    .lock_read("on_have")
+                    .get_chunks()
+                    .is_ok_and(|c| !c.is_piece_have(p))
+            });
+        if first == Some(true) || wanted {
+            self.on_bitfield_notify.notify_waiters();
+        }
     }
 
     fn on_bitfield(&self, bitfield: ByteBufOwned) -> anyhow::Result<()> {
@@ -1928,6 +1958,8 @@ impl PeerHandler {
         let handle = self.addr;
         // A waited piece to help next, chosen between chunks of a piece of our own.
         let mut switch_to: Option<ValidPieceIndex> = None;
+        // Not before this does a Have or a Bitfield start a look.
+        let mut has_more_from = tokio::time::Instant::now();
         self.wait_for_bitfield().await;
 
         let mut update_interest = {
@@ -1948,6 +1980,8 @@ impl PeerHandler {
         };
 
         loop {
+            // Taken before the look, so that nothing told in between is lost.
+            let needed_notify = self.state.new_pieces_notify.notified();
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
@@ -1969,9 +2003,8 @@ impl PeerHandler {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
                 } else {
-                    // TODO: wait for a notification of interest, e.g. update of selected files or new streams or change
-                    // in peer interest.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    // A read that starts waiting and a new selection of files are told, a change in peer interest is not.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), needed_notify).await;
                     continue;
                 }
             }
@@ -1981,6 +2014,8 @@ impl PeerHandler {
 
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
+            // What this peer has may be the reason there is nothing: a Have or a Bitfield ends the wait too.
+            let has_more_notify = self.on_bitfield_notify.notified();
             let acquired = match switch_to.take() {
                 Some(w) => Some((w, true)),
                 None => self.acquire_next_piece()?,
@@ -2003,7 +2038,19 @@ impl PeerHandler {
                         // Half of default rw timeout not to race with it.
                         Duration::from_secs(5)
                     };
-                    match aframe!(tokio::time::timeout(retry, new_piece_notify)).await {
+                    // One that comes too soon waits for its time, and the look then sees all told by then.
+                    let has_more = async {
+                        has_more_notify.await;
+                        tokio::time::sleep_until(has_more_from).await;
+                        has_more_from = tokio::time::Instant::now() + HAS_MORE_EVERY;
+                    };
+                    let told = async {
+                        tokio::select! {
+                            _ = new_piece_notify => {}
+                            _ = has_more => {}
+                        }
+                    };
+                    match aframe!(tokio::time::timeout(retry, told)).await {
                         Ok(()) => debug!("woken up, new pieces might be available"),
                         Err(_) => debug!("woken up by sleep timer"),
                     }

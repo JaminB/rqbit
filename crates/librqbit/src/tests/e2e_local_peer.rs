@@ -2048,3 +2048,237 @@ async fn a_lenders_pieces_are_uploaded() -> anyhow::Result<()> {
     ensure!(id == stranger.t.info_hash());
     Ok(())
 }
+
+/// A peer that says nothing by itself: what it has is told by the test, message by message. The blocks asked of
+/// it are answered at once.
+struct Told {
+    data: Arc<Vec<u8>>,
+    piece: usize,
+    say: watch::Sender<Vec<Vec<u8>>>,
+}
+
+impl LocalPeer for Told {
+    fn connect(&self) -> Option<DuplexStream> {
+        let (ours, theirs) = tokio::io::duplex(1024 * KIB);
+        let (data, piece, mut said) = (self.data.clone(), self.piece, self.say.subscribe());
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut hs = [0u8; 68];
+            r.read_exact(&mut hs).await?;
+            hs[20..28].fill(0); // no extensions
+            hs[48..68].copy_from_slice(b"-XX0000-bbbbbbbbbbbb");
+            w.write_all(&hs).await?;
+            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            tokio::spawn(async move {
+                while let Ok(len) = r.read_u32().await {
+                    let mut m = vec![0u8; len as usize];
+                    if r.read_exact(&mut m).await.is_err() || tx.send(m).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut alive = tokio::time::interval(Duration::from_secs(3));
+            let mut n = 0;
+            loop {
+                let new = said.borrow_and_update()[n..].to_vec();
+                n += new.len();
+                for m in new {
+                    w.write_u32(m.len() as u32).await?;
+                    w.write_all(&m).await?;
+                }
+                tokio::select! {
+                    m = rx.recv() => {
+                        let Some(m) = m else { break };
+                        if m.first() != Some(&6) {
+                            continue;
+                        }
+                        let n = |i: usize| u32::from_be_bytes(m[i..i + 4].try_into().unwrap()) as usize;
+                        let from = n(1) * piece + n(5);
+                        w.write_u32(9 + n(9) as u32).await?;
+                        w.write_all(&[&[7], &m[1..9], &data[from..from + n(9)]].concat()).await?;
+                    }
+                    r = said.changed() => if r.is_err() { break },
+                    _ = alive.tick() => w.write_u32(0).await?,
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        Some(ours)
+    }
+
+    fn pace(&self) -> Option<LocalPace> {
+        None
+    }
+}
+
+impl Told {
+    /// Unchokes, and has nothing yet.
+    fn new(film: &Film) -> Arc<Self> {
+        Arc::new(Self {
+            data: film.data.clone(),
+            piece: film.piece,
+            say: watch::channel(vec![vec![1]]).0,
+        })
+    }
+
+    fn has(&self, piece: u32) {
+        let have = [&[4], &piece.to_be_bytes()[..]].concat();
+        self.say.send_modify(|s| s.push(have));
+    }
+}
+
+/// Well under the 5 s after which a peer with nothing to do looks again by itself.
+const SOON: Duration = Duration::from_secs(2);
+
+/// A peer that had nothing for us is asked as soon as it says it has more, by a Have or a Bitfield, not only when its
+/// requester looks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piece_told_later_is_asked_at_once() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(4 * 32, 32).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let peer = Told::new(&film);
+    peer.has(0);
+    c.t.set_local_peer(Some(peer.clone()))?;
+    wait_for("the first piece", 20, || {
+        c.fetched().is_ok_and(|f| f.0 == film.piece as u64)
+    })
+    .await?;
+    for n in 1..=2 {
+        // It has nothing to do by now.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let start = Instant::now();
+        match n {
+            1 => peer.has(1),
+            _ => peer.say.send_modify(|s| s.push(vec![5, 0xf0])),
+        }
+        let all = if n == 1 { 2 } else { 4 };
+        wait_for("what was told", 20, || {
+            c.fetched().is_ok_and(|f| f.0 == all * film.piece as u64)
+        })
+        .await?;
+        let took = start.elapsed();
+        ensure!(took < SOON, "message {n}: asked after {took:?}");
+    }
+    c.session.stop().await;
+    Ok(())
+}
+
+/// A torrent with nothing selected keeps a peer that has a part of it. That peer is asked as soon as a stream or a
+/// selection needs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_peer_is_asked_at_once_when_something_is_needed() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    for by_stream in [true, false] {
+        let film = Film::new(4 * 32, 32).await?;
+        let c = film
+            .client(film.torrent.clone(), vec![], Default::default())
+            .await?;
+        c.session.update_only_files(&c.t, &HashSet::new()).await?;
+        let peer = Told::new(&film);
+        peer.has(0);
+        c.t.set_local_peer(Some(peer.clone()))?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ensure!(c.fetched()?.0 == 0, "it is not needed yet");
+        let start = Instant::now();
+        let mut stream = None;
+        if by_stream {
+            let s = stream.insert(c.t.clone().stream(0).await?);
+            let mut b = vec![0u8; film.piece];
+            timeout(Duration::from_secs(20), s.read_exact(&mut b)).await??;
+        } else {
+            c.session.update_only_files(&c.t, &[0].into()).await?;
+            wait_for("the piece", 20, || {
+                c.fetched().is_ok_and(|f| f.0 == film.piece as u64)
+            })
+            .await?;
+        }
+        let took = start.elapsed();
+        ensure!(took < SOON, "by a stream {by_stream}: asked after {took:?}");
+        c.session.stop().await;
+    }
+    Ok(())
+}
+
+/// However often a peer says what it has, that starts a look for a piece only every 200 ms, and the last it said is
+/// not lost. A piece we have, or none of the torrent, starts none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_says_much_starts_few_looks() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(4 * 32, 32).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let peer = Told::new(&film);
+    let live = c.t.live().context("not live")?;
+    let looks = || live.looks.load(SeqCst);
+    // The first ends the wait for the bitfield, whatever it is of.
+    peer.has(200);
+    c.t.set_local_peer(Some(peer.clone()))?;
+    wait_for("the first look", 20, || looks() > 0).await?;
+    peer.has(0);
+    wait_for("the first piece", 20, || {
+        c.fetched().is_ok_and(|f| f.0 == film.piece as u64)
+    })
+    .await?;
+    let have = |piece: u8| vec![4, 0, 0, 0, piece];
+    for (what, message, starts) in [
+        ("a piece we have", have(0), false),
+        ("a piece out of range", have(200), false),
+        ("a bitfield", vec![5, 0x80], true),
+    ] {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (before, start) = (looks(), Instant::now());
+        for _ in 0..200 {
+            peer.say.send_modify(|s| s.push(message.clone()));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (n, windows) = (looks() - before, start.elapsed().as_millis() / 200);
+        let windows = if starts { windows + 1 } else { 0 };
+        // One more by the timer.
+        ensure!(
+            n as u128 <= windows + 1,
+            "{what}: {n} looks in {windows} windows"
+        );
+        ensure!(!starts || n > 1, "{what}: {n} looks");
+    }
+    // Right after the last look, so it has to wait for its time.
+    peer.say.send_modify(|s| s.push(vec![5, 0xf0]));
+    wait_for("the last it said", SOON.as_secs(), || {
+        c.fetched().is_ok_and(|f| f.0 == 4 * film.piece as u64)
+    })
+    .await?;
+    c.session.stop().await;
+    Ok(())
+}
+
+/// A stream whose start is here reads ahead at once from a peer that stayed connected, though no read waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_opened_here_reads_ahead_at_once() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    let film = Film::new(4 * 32, 32).await?;
+    let c = film
+        .client(film.torrent.clone(), vec![], Default::default())
+        .await?;
+    let peer = Told::new(&film);
+    peer.has(0);
+    c.t.set_local_peer(Some(peer.clone()))?;
+    wait_for("the first piece", 20, || {
+        c.fetched().is_ok_and(|f| f.0 == film.piece as u64)
+    })
+    .await?;
+    c.session.update_only_files(&c.t, &HashSet::new()).await?;
+    // It looks once more, and then sleeps: nothing is selected and nothing read.
+    peer.has(1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    ensure!(c.fetched()?.0 == film.piece as u64, "it is not needed yet");
+    let _stream = c.t.clone().stream(0).await?;
+    wait_for("the next piece", SOON.as_secs(), || {
+        c.fetched().is_ok_and(|f| f.0 == 2 * film.piece as u64)
+    })
+    .await?;
+    c.session.stop().await;
+    Ok(())
+}
