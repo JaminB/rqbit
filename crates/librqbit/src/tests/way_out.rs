@@ -206,7 +206,7 @@ async fn a_shut_session_sends_nothing(proxy: bool, restored: bool) {
     assert_eq!((count, paused), (1, false));
     // Not while it is still being checked, which would be a silence of another kind.
     timeout(Duration::from_secs(60), async {
-        while !session.with_torrents(|t| t.all(|(_, t)| t.live().is_some())) {
+        while session.with_torrents(|t| t.filter(|(_, t)| t.live().is_none()).count()) > 0 {
             sleep(Duration::from_millis(20)).await;
         }
     })
