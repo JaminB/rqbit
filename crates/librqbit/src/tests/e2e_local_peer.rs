@@ -21,13 +21,14 @@ use librqbit_core::hash_id::Id20;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, DuplexStream},
+    net::TcpListener,
     sync::{mpsc, watch},
     time::{Instant, sleep_until, timeout},
 };
 
 use crate::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, LOCAL_PEER, LocalPace, LocalPeer,
-    ManagedTorrent, PeerConnectionOptions, Session, SessionOptions, create_torrent,
+    ManagedTorrent, PeerConnectionOptions, Session, SessionOptions, Tie, WayOut, create_torrent,
     spawn_utils::BlockingSpawner,
     storage::{StorageFactory, StorageFactoryExt, TorrentStorage},
     tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
@@ -364,7 +365,7 @@ impl Seed {
 
     /// As a stranger: listens on 127.0.0.1.
     async fn listen(self: &Arc<Self>) -> anyhow::Result<SocketAddr> {
-        let l = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = l.local_addr()?;
         let me = self.clone();
         tokio::spawn(async move {
@@ -1545,6 +1546,49 @@ async fn share_by_second() -> anyhow::Result<()> {
         shares.join(" ")
     );
     c.session.stop().await;
+    Ok(())
+}
+
+/// The way out is for what goes to somebody else. A lender is in this process: a shut one neither ends the pipe
+/// that is open nor keeps a new one from opening, and no stranger is dialled meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lender_goes_on_while_the_way_out_is_shut() -> anyhow::Result<()> {
+    let _serial = SERIAL.lock().await;
+    for shut_from_the_start in [true, false] {
+        let film = Film::new(4 * KIB, 256).await?;
+        let stranger = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let way = if shut_from_the_start {
+            WayOut::shut(Tie::None)
+        } else {
+            WayOut::open(Tie::None)
+        };
+        let o = SessionOptions {
+            way_out: Some(way.clone()),
+            disable_local_service_discovery: true,
+            ..Default::default()
+        };
+        let strangers = vec![stranger.local_addr()?];
+        let c = film.client(film.torrent.clone(), strangers, o).await?;
+        if !shut_from_the_start {
+            let dialled = timeout(Duration::from_secs(5), stranger.accept()).await;
+            ensure!(dialled.is_ok(), "the stranger is not dialled while open");
+        }
+        // 2 s in all
+        let seed = film.seed(lends(2 * KIB, 5));
+        c.t.set_local_peer(Some(lender(&seed)))?;
+        wait_for("a first piece", 10, || {
+            c.fetched().is_ok_and(|f| f.0 >= film.piece as u64)
+        })
+        .await?;
+        way.set_shut();
+        let len = film.data.len() as u64;
+        ensure!(c.fetched()?.0 < len, "it was over before the shut");
+        c.completed(20).await?;
+        ensure!(c.fetched()?.0 == len);
+        ensure!(seed.conns.load(SeqCst) == 1, "its pipe was cut");
+        let dialled = timeout(Duration::from_millis(500), stranger.accept()).await;
+        ensure!(dialled.is_err(), "a stranger was dialled while shut");
+    }
     Ok(())
 }
 
