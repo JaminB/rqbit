@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: each socket remembers its tie, and sends nothing while the way out is shut.
+
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     task::Poll,
@@ -10,6 +12,7 @@ use crate::{
     Error,
     addr::{ToV6Mapped, TryToV4},
     bind_device::BindDevice,
+    way_out::{State, Tied},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -54,11 +57,26 @@ impl Default for BindOpts<'_> {
 pub struct MaybeDualstackSocket<S> {
     socket: S,
     addr_kind: SocketAddrKind,
+    /// None: made without a way out, so nothing is asked.
+    tied: Option<Tied>,
 }
 
 impl<S> MaybeDualstackSocket<S> {
     pub fn socket(&self) -> &S {
         &self.socket
+    }
+
+    /// The way out as this socket sees it. What is sent past the wrapper, by `socket()`, does not ask it.
+    pub fn tied(&self) -> Tied {
+        self.tied.clone().unwrap_or_default()
+    }
+
+    /// While the answer is held, nobody can shut the way.
+    pub(crate) fn hold(&self) -> std::io::Result<Option<tokio::sync::watch::Ref<'_, State>>> {
+        self.tied
+            .as_ref()
+            .map(|tied| tied.hold().map_err(std::io::Error::other))
+            .transpose()
     }
 
     pub fn bind_addr(&self) -> SocketAddr {
@@ -158,9 +176,10 @@ impl MaybeDualstackSocket<Socket> {
             debug!(reuse_addr=?socket.reuse_address());
         }
 
-        if let Some(bd) = opts.device {
-            bd.bind_sref(&socket, addr_kind.is_v6())?;
-        }
+        let tied = opts
+            .device
+            .map(|bd| bd.tie(&socket, addr_kind.is_v6()))
+            .transpose()?;
 
         socket.bind(&addr.into()).map_err(|e| {
             trace!(?addr, "error binding: {e:#}");
@@ -191,7 +210,11 @@ impl MaybeDualstackSocket<Socket> {
             .set_nonblocking(true)
             .map_err(Error::SetNonblocking)?;
 
-        Ok(Self { socket, addr_kind })
+        Ok(Self {
+            socket,
+            addr_kind,
+            tied,
+        })
     }
 }
 
@@ -243,6 +266,7 @@ impl TryFrom<std::os::fd::OwnedFd> for MaybeDualstackSocket<tokio::net::TcpListe
 
         Ok(Self {
             addr_kind,
+            tied: None,
             socket: tokio::net::TcpListener::from_std(std::net::TcpListener::from(sock))
                 .map_err(Error::TokioFromStd)?,
         })
@@ -260,6 +284,7 @@ impl MaybeDualstackSocket<tokio::net::TcpListener> {
             socket: tokio::net::TcpListener::from_std(std::net::TcpListener::from(sock.socket))
                 .map_err(Error::TokioFromStd)?,
             addr_kind: sock.addr_kind,
+            tied: sock.tied,
         })
     }
 
@@ -340,6 +365,7 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
             socket: tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(sock.socket))
                 .map_err(Error::TokioFromStd)?,
             addr_kind: sock.addr_kind,
+            tied: sock.tied,
         })
     }
 
@@ -350,7 +376,21 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
 
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
         let target = self.convert_addr_for_send(target);
-        self.socket.send_to(buf, target).await
+        if self.tied.is_none() {
+            return self.socket.send_to(buf, target).await;
+        }
+        loop {
+            let sent = {
+                let _open = self.hold()?;
+                self.socket.try_send_to(buf, target)
+            };
+            match sent {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.socket.writable().await?
+                }
+                sent => return sent,
+            }
+        }
     }
 
     pub fn poll_send_to(
@@ -359,6 +399,10 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
         buf: &[u8],
         target: SocketAddr,
     ) -> Poll<std::io::Result<usize>> {
+        let _open = match self.hold() {
+            Ok(open) => open,
+            Err(e) => return Poll::Ready(Err(e)),
+        };
         let target = self.convert_addr_for_send(target);
         self.socket.poll_send_to(cx, buf, target)
     }

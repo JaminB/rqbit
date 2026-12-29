@@ -1,0 +1,525 @@
+// Added by JaminB, 2026: tests of a session whose way out is shut, and opened later. Whoever it could reach listens
+// on 127.0.0.1 and counts.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    time::{sleep, timeout},
+};
+
+use crate::{
+    AddTorrent, AddTorrentOptions, ConnectionOptions, CreateTorrentOptions, DhtSessionConfig,
+    Error, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig, Tie, WayOut,
+    create_torrent,
+    peer_info_reader::read_metainfo_from_peer,
+    spawn_utils::BlockingSpawner,
+    stream_connect::{SocksProxyConfig, StreamConnector, StreamConnectorArgs},
+    tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
+};
+
+const SOON: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
+struct Heard {
+    addr: SocketAddr,
+    times: Arc<AtomicUsize>,
+}
+
+impl Heard {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            times: Default::default(),
+        }
+    }
+
+    fn times(&self) -> usize {
+        self.times.load(SeqCst)
+    }
+
+    async fn datagrams() -> Self {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let heard = Self::new(sock.local_addr().unwrap());
+        let times = heard.times.clone();
+        tokio::spawn(async move {
+            loop {
+                if sock.recv(&mut [0; 2048]).await.is_ok() {
+                    times.fetch_add(1, SeqCst);
+                }
+            }
+        });
+        heard
+    }
+
+    /// Each caller is told `answer` and then kept waiting.
+    async fn connects(answer: Vec<u8>) -> Self {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let heard = Self::new(tcp.local_addr().unwrap());
+        let times = heard.times.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = tcp.accept().await {
+                times.fetch_add(1, SeqCst);
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    if answer.is_empty() {
+                        return sleep(Duration::from_secs(600)).await;
+                    }
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let _ = stream.write_all(&answer).await;
+                });
+            }
+        });
+        heard
+    }
+}
+
+struct World {
+    udp_tracker: Heard,
+    http_tracker: Heard,
+    peer: Heard,
+    socks: Heard,
+    bootstrap: Heard,
+    dir: TempDir,
+    torrent: Vec<u8>,
+}
+
+impl World {
+    async fn new() -> Self {
+        let peer = Heard::connects(vec![]).await;
+        let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+        body.extend([127, 0, 0, 1]);
+        body.extend(peer.addr.port().to_be_bytes());
+        body.push(b'e');
+        let mut answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        answer.extend(body);
+        let http_tracker = Heard::connects(answer).await;
+        Self::with(peer, http_tracker).await
+    }
+
+    async fn with_http_tracker(addr: SocketAddr) -> Self {
+        Self::with(Heard::connects(vec![]).await, Heard::new(addr)).await
+    }
+
+    async fn with(peer: Heard, http_tracker: Heard) -> Self {
+        let udp_tracker = Heard::datagrams().await;
+        let files = create_default_random_dir_with_torrents(1, 65536, Some("way_out"));
+        let options = CreateTorrentOptions {
+            trackers: vec![
+                format!("udp://{}", udp_tracker.addr),
+                format!("http://{}/announce", http_tracker.addr),
+            ],
+            ..Default::default()
+        };
+        let torrent = create_torrent(files.path(), options, &BlockingSpawner::new(1))
+            .await
+            .unwrap();
+        Self {
+            udp_tracker,
+            http_tracker,
+            peer,
+            socks: Heard::connects(vec![]).await,
+            bootstrap: Heard::datagrams().await,
+            dir: TempDir::with_prefix("way_out").unwrap(),
+            torrent: torrent.as_bytes().unwrap().to_vec(),
+        }
+    }
+
+    async fn session(&self, way: &WayOut, proxy: bool) -> Arc<Session> {
+        let options = SessionOptions {
+            dht: Some(DhtSessionConfig {
+                bootstrap_addrs: Some(vec![self.bootstrap.addr.to_string()]),
+                port: None,
+                persistence: None,
+            }),
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(self.dir.path().join("session")),
+            }),
+            connect: Some(ConnectionOptions {
+                proxy_url: proxy.then(|| format!("socks5://{}", self.socks.addr)),
+                ..Default::default()
+            }),
+            disable_local_service_discovery: true,
+            way_out: Some(way.clone()),
+            ..Default::default()
+        };
+        Session::new_with_opts(self.dir.path().join("files"), options)
+            .await
+            .unwrap()
+    }
+
+    async fn add(&self, session: &Arc<Session>) {
+        let options = AddTorrentOptions {
+            initial_peers: Some(vec![self.peer.addr]),
+            ..Default::default()
+        };
+        session
+            .add_torrent(AddTorrent::from_bytes(self.torrent.clone()), Some(options))
+            .await
+            .unwrap();
+    }
+
+    fn heard(&self) -> [(&'static str, usize); 5] {
+        [
+            ("UDP tracker", self.udp_tracker.times()),
+            ("HTTP tracker", self.http_tracker.times()),
+            ("peer", self.peer.times()),
+            ("SOCKS server", self.socks.times()),
+            ("bootstrap", self.bootstrap.times()),
+        ]
+    }
+}
+
+/// And opened later it connects.
+async fn a_shut_session_sends_nothing(proxy: bool, restored: bool) {
+    setup_test_logging();
+    let world = World::new().await;
+    if restored {
+        let session = world.session(&WayOut::shut(Tie::None), proxy).await;
+        world.add(&session).await;
+        session.stop().await;
+    }
+    let way = WayOut::shut(Tie::None);
+    let session = world.session(&way, proxy).await;
+    if !restored {
+        world.add(&session).await;
+    }
+    let (count, paused) = session.with_torrents(|t| {
+        t.fold((0, false), |(n, paused), (_, t)| {
+            (n + 1, paused | t.is_paused())
+        })
+    });
+    assert_eq!((count, paused), (1, false));
+    // Not while it is still being checked, which would be a silence of another kind.
+    timeout(Duration::from_secs(60), async {
+        while session.with_torrents(|t| t.filter(|(_, t)| t.live().is_none()).count()) > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    sleep(Duration::from_secs(3)).await;
+    assert!(
+        world.heard().iter().all(|h| h.1 == 0),
+        "{:?}",
+        world.heard()
+    );
+
+    way.set_open(Tie::None);
+    // Behind a proxy the HTTP tracker and the peer are only reached through it.
+    let awaited = if proxy {
+        vec![&world.udp_tracker, &world.socks, &world.bootstrap]
+    } else {
+        vec![
+            &world.udp_tracker,
+            &world.http_tracker,
+            &world.peer,
+            &world.bootstrap,
+        ]
+    };
+    timeout(SOON, async {
+        while awaited.iter().any(|h| h.times() == 0) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{:?}", world.heard()));
+    if proxy {
+        assert_eq!((world.http_tracker.times(), world.peer.times()), (0, 0));
+    }
+    session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_session_sends_nothing_for_an_added_torrent() {
+    a_shut_session_sends_nothing(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_session_sends_nothing_for_a_restored_torrent() {
+    a_shut_session_sends_nothing(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_session_sends_nothing_to_its_proxy_for_an_added_torrent() {
+    a_shut_session_sends_nothing(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_session_sends_nothing_to_its_proxy_for_a_restored_torrent() {
+    a_shut_session_sends_nothing(true, true).await;
+}
+
+/// The tracker would keep it; so we end it, and nothing is left that could send once it is shut.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_idle_connection_outlives_an_answer() {
+    let tracker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let world = World::with_http_tracker(tracker.local_addr().unwrap()).await;
+    let session = world.session(&WayOut::open(Tie::None), false).await;
+    world.add(&session).await;
+    let (mut asked, _) = timeout(SOON, tracker.accept()).await.unwrap().unwrap();
+    assert_ne!(asked.read(&mut [0; 4096]).await.unwrap(), 0);
+    asked
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 27\r\nconnection: keep-alive\r\n\r\nd8:intervali1800e5:peers0:e")
+        .await
+        .unwrap();
+    let end = timeout(Duration::from_secs(1), asked.read(&mut [0; 99])).await;
+    assert!(matches!(end.expect("kept"), Ok(0) | Err(_)));
+    session.stop().await;
+}
+
+/// With a listener and local discovery too, and under each tie: a bind is no reason to fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_with_dht_and_udp_trackers_is_made_shut() {
+    let device = Tie::Device {
+        name: "no such adapter".into(),
+        v4: Ipv4Addr::LOCALHOST,
+        v6: None,
+        seen: 1,
+    };
+    for tie in [Tie::None, Tie::Pending, device] {
+        let dir = TempDir::with_prefix("way_out").unwrap();
+        let options = SessionOptions {
+            dht: Some(DhtSessionConfig {
+                persistence: None,
+                ..Default::default()
+            }),
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            way_out: Some(WayOut::shut(tie)),
+            ..Default::default()
+        };
+        let session = timeout(SOON, Session::new_with_opts(dir.path().into(), options))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(session.get_dht().is_some());
+        session.stop().await;
+    }
+}
+
+/// A torrent from an address is asked for by the user, who is told; it does not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_from_an_address_is_refused_while_shut() {
+    let world = World::new().await;
+    let session = world.session(&WayOut::shut(Tie::None), false).await;
+    let url = format!("http://{}/a.torrent", world.http_tracker.addr);
+    let added = session.add_torrent(AddTorrent::from_url(url), None);
+    let e = timeout(SOON, added).await.unwrap().err().unwrap();
+    assert!(format!("{e:#}").contains("no way out"), "{e:#}");
+    assert_eq!(world.http_tracker.times(), 0);
+}
+
+fn connector(way: &WayOut, socks: Option<SocketAddr>) -> StreamConnectorArgs {
+    StreamConnectorArgs {
+        enable_tcp: socks.is_none(),
+        socks_proxy_config: socks
+            .map(|addr| SocksProxyConfig::parse(&format!("socks5://{addr}")).unwrap()),
+        bind_device: Some(way.clone().into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_dial_under_way_fails_when_it_is_shut() {
+    let socks = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let way = WayOut::open(Tie::None);
+    let args = connector(&way, Some(socks.local_addr().unwrap()));
+    let connector = StreamConnector::new(args).await.unwrap();
+    let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+    let dial = tokio::spawn(async move { connector.connect(peer).await.err() });
+    // It greets the proxy, which never answers.
+    let (mut asked, _) = timeout(SOON, socks.accept()).await.unwrap().unwrap();
+    assert_ne!(asked.read(&mut [0; 99]).await.unwrap(), 0);
+    assert!(!dial.is_finished());
+    way.set_shut();
+    let e = timeout(SOON, dial).await.unwrap().unwrap();
+    assert!(matches!(e, Some(Error::Shut)), "{e:?}");
+    let end = timeout(SOON, asked.read(&mut [0; 99])).await.unwrap();
+    assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
+}
+
+/// The dial to a proxy is not tied, so under a tie there is none.
+#[tokio::test]
+async fn no_dial_to_a_proxy_under_a_tie() {
+    let socks = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let way = WayOut::open(Tie::Device {
+        name: "any".into(),
+        v4: Ipv4Addr::LOCALHOST,
+        v6: None,
+        seen: 1,
+    });
+    let args = connector(&way, Some(socks.local_addr().unwrap()));
+    let connector = StreamConnector::new(args).await.unwrap();
+    let r = connector.connect(([127, 0, 0, 1], 1).into()).await;
+    assert!(matches!(r, Err(Error::Shut)));
+    assert!(
+        timeout(Duration::from_millis(300), socks.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn whoever_holds_a_way_out_needs_no_way_to_connect() {
+    let none = |bind_device| StreamConnectorArgs {
+        bind_device,
+        ..Default::default()
+    };
+    assert!(StreamConnector::new(none(None)).await.is_err());
+    // `bind_device_name` is no such thing.
+    #[cfg(unix)]
+    {
+        let name = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let named = librqbit_dualstack_sockets::BindDevice::new_from_name(name).unwrap();
+        assert!(StreamConnector::new(none(Some(named))).await.is_err());
+    }
+    let way = WayOut::shut(Tie::None);
+    assert!(StreamConnector::new(none(Some(way.into()))).await.is_ok());
+}
+
+/// The peer is dialled within seconds, though its connect time limit is one.
+#[tokio::test]
+async fn a_peer_waits_25_hours_for_the_opening() {
+    let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = peer.local_addr().unwrap();
+    let way = WayOut::shut(Tie::None);
+    let connector = StreamConnector::new(connector(&way, None)).await.unwrap();
+    let options = crate::PeerConnectionOptions {
+        connect_timeout: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let dial = tokio::spawn(read_metainfo_from_peer(
+        addr,
+        Default::default(),
+        Default::default(),
+        Some(options),
+        BlockingSpawner::new(1),
+        Arc::new(connector),
+        "test".to_owned(),
+    ));
+    tokio::time::pause();
+    for _ in 0..25 * 60 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+    }
+    tokio::time::resume();
+    assert!(!dial.is_finished());
+    assert!(
+        timeout(Duration::from_secs(1), peer.accept())
+            .await
+            .is_err()
+    );
+    way.set_open(Tie::None);
+    timeout(SOON, peer.accept()).await.unwrap().unwrap();
+}
+
+/// From adding the torrent to its last byte.
+async fn download(torrent: &[u8], from: SocketAddr, way_out: Option<WayOut>) -> Duration {
+    let dir = TempDir::with_prefix("way_out").unwrap();
+    let options = SessionOptions {
+        dht: None,
+        disable_local_service_discovery: true,
+        way_out,
+        ..Default::default()
+    };
+    let session = Session::new_with_opts(dir.path().into(), options)
+        .await
+        .unwrap();
+    let options = AddTorrentOptions {
+        initial_peers: Some(vec![from]),
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let handle = session
+        .add_torrent(AddTorrent::from_bytes(torrent.to_vec()), Some(options))
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    timeout(Duration::from_secs(60), handle.wait_until_completed())
+        .await
+        .unwrap()
+        .unwrap();
+    let took = start.elapsed();
+    session.stop().await;
+    took
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_peer_as_before() {
+    let files = create_default_random_dir_with_torrents(1, 4 * 1024 * 1024, Some("way_out"));
+    let torrent = create_torrent(files.path(), Default::default(), &BlockingSpawner::new(1))
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap();
+    let from = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|free| free.local_addr())
+        .unwrap();
+    let _seeder = seeder(files.path(), &torrent, from).await;
+    // The first one of all is not counted.
+    download(&torrent, from, None).await;
+    let mut took = [vec![], vec![]];
+    for round in 0..5 {
+        for i in [round % 2, 1 - round % 2] {
+            let way = (i == 1).then(|| WayOut::open(Tie::None));
+            took[i].push(download(&torrent, from, way).await);
+        }
+    }
+    let [without, with] = took.map(|mut t| {
+        t.sort();
+        t
+    });
+    println!("4 MiB from one peer: {without:?} without a way out, {with:?} with an open one");
+    assert!(with[2] < without[2] * 2 + Duration::from_millis(300));
+}
+
+async fn seeder(files: &Path, torrent: &[u8], listen_addr: SocketAddr) -> Arc<Session> {
+    let options = SessionOptions {
+        dht: None,
+        disable_local_service_discovery: true,
+        listen: Some(ListenerOptions {
+            listen_addr,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let session = Session::new_with_opts(files.into(), options).await.unwrap();
+    let options = AddTorrentOptions {
+        output_folder: Some(files.to_str().unwrap().to_owned()),
+        overwrite: true,
+        ..Default::default()
+    };
+    let handle = session
+        .add_torrent(AddTorrent::from_bytes(torrent.to_vec()), Some(options))
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    timeout(Duration::from_secs(60), handle.wait_until_completed())
+        .await
+        .unwrap()
+        .unwrap();
+    session
+}

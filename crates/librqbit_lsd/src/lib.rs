@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: announces only while there is a way out.
+
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -216,6 +218,14 @@ cookie: {cookie}\r
     }
 
     async fn task_announce_periodically(self, info_hash: Id20, port: u16) -> anyhow::Result<()> {
+        self.inner
+            .socket
+            .tied()
+            .while_open(|| self.announce_periodically(info_hash, port))
+            .await
+    }
+
+    async fn announce_periodically(&self, info_hash: Id20, port: u16) -> anyhow::Result<()> {
         let mut interval = tokio::time::interval(Duration::from_secs(60 * 5));
         loop {
             interval.tick().await;

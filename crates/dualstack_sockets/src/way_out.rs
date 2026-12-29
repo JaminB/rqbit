@@ -1,0 +1,242 @@
+// Added by JaminB, 2026: a way out that can be shut, for every socket made with it.
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    future::poll_fn,
+    net::{Ipv4Addr, Ipv6Addr},
+    pin::pin,
+    sync::Arc,
+    task::{Poll, ready},
+};
+
+use tokio::sync::watch;
+
+use crate::{Error, Result};
+
+/// What a socket is held to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tie {
+    /// Any adapter.
+    None,
+    /// To an adapter that is not known yet: never sends.
+    Pending,
+    /// To an adapter and its own address. The adapter's number is looked up by name for each socket: systems give
+    /// it to another adapter soon after.
+    Device {
+        name: String,
+        v4: Ipv4Addr,
+        v6: Option<Ipv6Addr>,
+        /// Counts the adapter's appearances: a socket from before it was gone is under another tie.
+        seen: u64,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct State {
+    number: u64,
+    open: bool,
+    tie: Tie,
+}
+
+impl State {
+    fn is_open(&self) -> bool {
+        self.open && self.tie != Tie::Pending
+    }
+}
+
+/// Whether sockets may send, and by what. While it is shut they can be made and bound, and send nothing.
+#[derive(Clone, Debug)]
+pub struct WayOut(Arc<watch::Sender<State>>);
+
+impl WayOut {
+    /// Sockets made now are already tied as `intended`.
+    pub fn shut(intended: Tie) -> Self {
+        Self::new(false, intended)
+    }
+
+    pub fn open(tie: Tie) -> Self {
+        Self::new(true, tie)
+    }
+
+    fn new(open: bool, tie: Tie) -> Self {
+        let state = State {
+            number: 0,
+            open,
+            tie,
+        };
+        Self(Arc::new(watch::Sender::new(state)))
+    }
+
+    /// The tie stays. Once this has returned, no datagram goes out.
+    pub fn set_shut(&self) {
+        self.set(false, None);
+    }
+
+    pub fn set_shut_as(&self, intended: Tie) {
+        self.set(false, Some(intended));
+    }
+
+    pub fn set_open(&self, tie: Tie) {
+        self.set(true, Some(tie));
+    }
+
+    fn set(&self, open: bool, tie: Option<Tie>) {
+        self.0.send_modify(|s| {
+            s.number += 1;
+            s.open = open;
+            if let Some(tie) = tie {
+                s.tie = tie;
+            }
+        });
+    }
+
+    /// Another one after every call of a `set_…`.
+    pub fn number(&self) -> u64 {
+        self.0.borrow().number
+    }
+
+    /// Never under `Tie::Pending`.
+    pub fn is_open(&self) -> bool {
+        self.0.borrow().is_open()
+    }
+
+    /// Also while shut: what a new socket is tied as.
+    pub fn tie(&self) -> Tie {
+        self.0.borrow().tie.clone()
+    }
+
+    /// Returns at once when the number is no longer `n`: take `n` before the first step, and no change is missed.
+    pub async fn changed_since(&self, n: u64) -> u64 {
+        self.wait(|s| s.number != n).await
+    }
+
+    /// Returns at once when open.
+    pub async fn opened(&self) -> u64 {
+        self.wait(State::is_open).await
+    }
+
+    async fn wait(&self, until: impl FnMut(&State) -> bool) -> u64 {
+        let mut state = self.0.subscribe();
+        let number = state.wait_for(until).await.map(|s| s.number);
+        match number {
+            Ok(n) => n,
+            // The sender is in `self`.
+            Err(_) => std::future::pending().await,
+        }
+    }
+
+    /// For something no tie was applied to: it may send only while there is none.
+    pub fn untied(&self) -> Tied {
+        self.tied_as(Tie::None)
+    }
+
+    /// For something that makes its sockets when it sends.
+    pub fn any(&self) -> Tied {
+        Tied {
+            way: self.clone(),
+            tie: None,
+        }
+    }
+
+    /// For a socket that was tied so.
+    pub(crate) fn tied_as(&self, tie: Tie) -> Tied {
+        Tied {
+            way: self.clone(),
+            tie: Some(tie),
+        }
+    }
+}
+
+/// The way out, as a thing sees it that remembers its tie: shut also while the way has another one.
+#[derive(Clone, Debug)]
+pub struct Tied {
+    way: WayOut,
+    tie: Option<Tie>,
+}
+
+/// Always open.
+impl Default for Tied {
+    fn default() -> Self {
+        WayOut::open(Tie::None).any()
+    }
+}
+
+impl Tied {
+    fn fits(&self, s: &State) -> bool {
+        s.is_open() && self.tie.as_ref().is_none_or(|t| *t == s.tie)
+    }
+
+    /// While the answer is held, nobody can shut the way: hold it over one system call, never over an `await`.
+    pub(crate) fn hold(&self) -> Result<watch::Ref<'_, State>> {
+        let s = self.way.0.borrow();
+        if self.fits(&s) {
+            Ok(s)
+        } else {
+            Err(Error::Shut)
+        }
+    }
+
+    /// `hold`, if the number is still `n`.
+    pub(crate) fn hold_at(&self, n: u64) -> Result<watch::Ref<'_, State>> {
+        let s = self.hold()?;
+        if s.number == n {
+            Ok(s)
+        } else {
+            Err(Error::Shut)
+        }
+    }
+
+    pub(crate) fn is_mute(&self) -> bool {
+        self.tie == Some(Tie::Pending)
+    }
+
+    /// The number, or that it is shut.
+    pub fn now(&self) -> Result<u64> {
+        Ok(self.hold()?.number)
+    }
+
+    pub fn number(&self) -> u64 {
+        self.way.number()
+    }
+
+    /// Returns at once when open.
+    pub async fn ready(&self) -> u64 {
+        self.way.wait(|s| self.fits(s)).await
+    }
+
+    /// `fut`, dropped when the number is no longer `n`.
+    pub async fn race<F: Future>(&self, n: u64, fut: F) -> Result<F::Output> {
+        let mut changed = pin!(self.way.changed_since(n));
+        let mut fut = pin!(fut);
+        poll_fn(|cx| {
+            if self.number() != n || changed.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(Error::Shut));
+            }
+            let out = ready!(fut.as_mut().poll(cx));
+            Poll::Ready(if self.number() == n {
+                Ok(out)
+            } else {
+                Err(Error::Shut)
+            })
+        })
+        .await
+    }
+
+    /// `fut` if it is open, dropped at the next change.
+    pub async fn once<F: Future>(&self, fut: F) -> Result<F::Output> {
+        self.race(self.now()?, fut).await
+    }
+
+    /// `work` while it is open, dropped at every change and begun anew at the next opening. So shut is a wait for
+    /// `work`, not a failure, and it begins with no back-off grown.
+    pub async fn while_open<F: Future>(&self, mut work: impl FnMut() -> F) -> F::Output {
+        loop {
+            let n = self.ready().await;
+            if let Ok(out) = self.race(n, work()).await {
+                return out;
+            }
+        }
+    }
+}

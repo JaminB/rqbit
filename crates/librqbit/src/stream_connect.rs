@@ -1,9 +1,9 @@
-// Modified by JaminB, 2026: the local peer, and uTP as a feature.
+// Modified by JaminB, 2026: the local peer, uTP as a feature, and no dial while the way out is shut.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
-use librqbit_dualstack_sockets::{BindDevice, ConnectOpts};
+use librqbit_dualstack_sockets::{BindDevice, ConnectOpts, Tied};
 use serde::Serialize;
 use tracing::debug;
 
@@ -138,6 +138,7 @@ pub(crate) struct StreamConnector {
     proxy_config: Option<SocksProxyConfig>,
     enable_tcp: bool,
     bind_device: Option<BindDevice>,
+    way: Tied,
     utp_socket: Option<Arc<UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
@@ -151,7 +152,8 @@ impl StreamConnector {
             config.enable_tcp,
             config.utp_socket.is_some(),
         ) {
-            (false, false, false) => {
+            // Whoever holds a way out may open one later.
+            (false, false, false) if config.bind_device.as_ref().is_none_or(|d| d.is_named()) => {
                 bail!("no way to connect to peers, enable TCP, uTP or socks proxy")
             }
             _ => {
@@ -159,7 +161,15 @@ impl StreamConnector {
             }
         }
 
+        let way = match &config.bind_device {
+            // The dial to the proxy is not tied.
+            Some(bd) if config.socks_proxy_config.is_some() => bd.way().untied(),
+            Some(bd) => bd.way().any(),
+            None => Tied::default(),
+        };
+
         Ok(Self {
+            way,
             proxy_config: config.socks_proxy_config,
             enable_tcp: config.enable_tcp,
             utp_socket: config.utp_socket,
@@ -216,7 +226,24 @@ impl StreamConnector {
         &self.stats
     }
 
+    /// Returns at once when there is a way out.
+    pub async fn ready(&self) {
+        self.way.ready().await;
+    }
+
+    /// `Error::Shut` says nothing about the peer: wait for `ready` and dial again. The number is the one the way out
+    /// had for the whole dial.
     pub async fn connect(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<(u64, ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
+        let n = self.way.now().map_err(|_| Error::Shut)?;
+        let dial = self.way.race(n, self.connect_while_open(addr));
+        let (kind, read, write) = dial.await.map_err(|_| Error::Shut)??;
+        Ok((n, kind, read, write))
+    }
+
+    async fn connect_while_open(
         &self,
         addr: SocketAddr,
     ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {

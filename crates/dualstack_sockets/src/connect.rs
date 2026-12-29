@@ -1,4 +1,11 @@
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+// Modified by JaminB, 2026: no connect while the way out is shut.
+
+use std::{
+    future::poll_fn,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::pin,
+    task::Poll,
+};
 
 use socket2::SockRef;
 
@@ -27,9 +34,18 @@ pub async fn tcp_connect<'a>(
     };
     let sref = SockRef::from(&sock);
 
-    if let Some(bd) = opts.bind_device {
-        bd.bind_sref(&sref, addr.is_ipv6())?;
-    }
+    let tied = match opts.bind_device {
+        Some(bd) => {
+            // Before the tie: a change in between is seen by `race`.
+            let n = bd.way().any().now()?;
+            let tied = bd.tie(&sref, addr.is_ipv6())?;
+            if tied.is_mute() {
+                return Err(Error::BindDeviceInvalid);
+            }
+            Some((tied, n))
+        }
+        None => None,
+    };
 
     if bind_addr.port() > 0 {
         #[cfg(not(windows))]
@@ -38,5 +54,14 @@ pub async fn tcp_connect<'a>(
         sref.bind(&bind_addr.into()).map_err(Error::Bind)?;
     }
 
-    sock.connect(addr).await.map_err(Error::Connect)
+    let mut connect = pin!(async move { sock.connect(addr).await.map_err(Error::Connect) });
+    let Some((tied, n)) = tied else {
+        return connect.await;
+    };
+    // The system is asked to connect in the first poll. Once `set_shut` has returned, no connect begins.
+    let first = poll_fn(|cx| Poll::Ready(tied.hold_at(n).map(|_held| connect.as_mut().poll(cx))));
+    match first.await? {
+        Poll::Ready(connected) => connected,
+        Poll::Pending => tied.race(n, connect).await?,
+    }
 }

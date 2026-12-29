@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: Shut.
+
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("error taking ownership of a socket from a file descriptor: {0}")]
@@ -52,6 +54,8 @@ pub enum Error {
     BindDeviceSetDeviceError(std::io::Error),
     #[error("error connecting: {0:#}")]
     Connect(std::io::Error),
+    #[error("there is no way out now")]
+    Shut,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

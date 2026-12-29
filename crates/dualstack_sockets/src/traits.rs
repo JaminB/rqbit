@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: no send while the way out is shut.
+
 use std::{
     net::SocketAddr,
     task::{Context, Poll},
@@ -41,6 +43,10 @@ impl PollSendToVectored for crate::UdpSocket {
         bufs: &[std::io::IoSlice<'_>],
         target: SocketAddr,
     ) -> Poll<std::io::Result<usize>> {
+        let _open = match self.hold() {
+            Ok(open) => open,
+            Err(e) => return Poll::Ready(Err(e)),
+        };
         let target = self.convert_addr_for_send(target);
         self.socket().poll_send_to_vectored(cx, bufs, target)
     }

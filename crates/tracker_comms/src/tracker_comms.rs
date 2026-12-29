@@ -1,3 +1,5 @@
+// Modified by JaminB, 2026: nothing is looked up or announced while the way out is shut.
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
@@ -14,6 +16,8 @@ use futures::StreamExt;
 use futures::future::Either;
 use futures::stream::BoxStream;
 use futures::stream::FuturesUnordered;
+use parking_lot::Mutex;
+use tokio::time::Instant;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::debug_span;
@@ -25,6 +29,7 @@ use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
+use librqbit_dualstack_sockets::Tied;
 
 pub struct TrackerComms {
     info_hash: Id20,
@@ -35,6 +40,8 @@ pub struct TrackerComms {
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
     reqwest_client: reqwest::Client,
+    /// The way out, as the sockets of `reqwest_client` see it.
+    http_way: Tied,
     key: u32,
 }
 
@@ -82,6 +89,30 @@ impl TorrentStatsProvider for () {
 
 type Sender = tokio::sync::mpsc::Sender<SocketAddr>;
 
+/// When a tracker last answered, kept over the openings of the way out: each of them begins with an announce, and
+/// trackers ban who announces too often.
+#[derive(Default)]
+struct LastAnswer(Mutex<Option<Instant>>);
+
+impl LastAnswer {
+    fn is_now(&self) {
+        *self.0.lock() = Some(Instant::now());
+    }
+
+    /// Returns at once if there was none for a minute.
+    async fn wait(&self) {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let last = *self.0.lock();
+        if let Some(at) = last
+            && at.elapsed() < MINUTE
+        {
+            // Not all torrents at the same moment.
+            let some = Duration::from_millis(rand::random::<u64>() % 5000);
+            tokio::time::sleep_until(at + MINUTE + some).await;
+        }
+    }
+}
+
 enum SupportedTracker {
     Udp(Url),
     Http(Url),
@@ -102,6 +133,17 @@ enum UdpTrackerResolveResult {
     Two(SocketAddrV4, SocketAddrV6),
 }
 
+/// Every name goes through here, so that a test can count them.
+async fn lookup(name: (&str, u16)) -> std::io::Result<impl Iterator<Item = SocketAddr>> {
+    #[cfg(test)]
+    LOOKUPS.set(LOOKUPS.get() + 1);
+    tokio::net::lookup_host(name).await
+}
+
+// Of one thread, as each of the tests that read it has.
+#[cfg(test)]
+thread_local!(pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 async fn udp_tracker_to_socket_addrs(
     host: url::Host<&str>,
     port: u16,
@@ -112,7 +154,7 @@ async fn udp_tracker_to_socket_addrs(
 
             let mut v4: Option<SocketAddrV4> = None;
             let mut v6: Option<SocketAddrV6> = None;
-            for addr in tokio::net::lookup_host((name, port))
+            for addr in lookup((name, port))
                 .await
                 .with_context(|| format!("error looking up hostname {name}"))?
             {
@@ -148,6 +190,7 @@ impl TrackerComms {
         force_interval: Option<Duration>,
         announce_port: u16,
         reqwest_client: reqwest::Client,
+        http_way: Tied,
         udp_client: UdpTrackerClient,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
@@ -180,6 +223,7 @@ impl TrackerComms {
                 tx,
                 announce_port,
                 reqwest_client,
+                http_way,
                 key: rand::random(),
             });
             let mut futures = FuturesUnordered::new();
@@ -236,11 +280,20 @@ impl TrackerComms {
     }
 
     async fn task_single_tracker_monitor_http(&self, tracker_url: Url) -> anyhow::Result<()> {
+        // Begun anew at each opening, so the tracker is told of an address that may be new.
+        let last = LastAnswer::default();
+        self.http_way
+            .while_open(|| self.monitor_http(&tracker_url, &last))
+            .await
+    }
+
+    async fn monitor_http(&self, tracker_url: &Url, last: &LastAnswer) -> anyhow::Result<()> {
+        last.wait().await;
         trace!(url=%tracker_url, "starting monitor");
         let mut event = Some(tracker_comms_http::TrackerRequestEvent::Started);
 
         loop {
-            let interval = (|| self.tracker_one_request_http(&tracker_url, event))
+            let interval = (|| self.tracker_one_request_http(tracker_url, event, last))
                 .retry(
                     ExponentialBuilder::new()
                         .without_max_times()
@@ -264,6 +317,7 @@ impl TrackerComms {
         &self,
         tracker_url: &Url,
         event: Option<tracker_comms_http::TrackerRequestEvent>,
+        last: &LastAnswer,
     ) -> anyhow::Result<Duration> {
         let stats = self.stats.get();
         let request = tracker_comms_http::TrackerRequest {
@@ -292,9 +346,11 @@ impl TrackerComms {
 
         let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
         if !response.status().is_success() {
+            last.is_now();
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
         let bytes = response.bytes().await?;
+        last.is_now();
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
@@ -323,6 +379,19 @@ impl TrackerComms {
         url: Url,
         client: UdpTrackerClient,
     ) -> anyhow::Result<()> {
+        let last = LastAnswer::default();
+        client
+            .way()
+            .while_open(|| self.monitor_udp(&url, &client, &last))
+            .await
+    }
+
+    async fn monitor_udp(
+        &self,
+        url: &Url,
+        client: &UdpTrackerClient,
+        last: &LastAnswer,
+    ) -> anyhow::Result<()> {
         if url.scheme() != "udp" {
             bail!("expected UDP scheme in {}", url);
         }
@@ -331,6 +400,7 @@ impl TrackerComms {
             url.port().context("missing port")?,
         );
 
+        last.wait().await;
         let mut sleep_interval: Option<Duration> = None;
         let mut prev_addrs: Option<UdpTrackerResolveResult> = None;
         loop {
@@ -361,7 +431,7 @@ impl TrackerComms {
             match addrs {
                 UdpTrackerResolveResult::One(addr) => {
                     match self
-                        .tracker_one_request_udp(addr, &client)
+                        .tracker_one_request_udp(addr, client, last)
                         .instrument(trace_span!("udp request", ?addr))
                         .await
                     {
@@ -373,9 +443,9 @@ impl TrackerComms {
                 }
                 UdpTrackerResolveResult::Two(v4, v6) => {
                     let (r4, r6) = tokio::join!(
-                        self.tracker_one_request_udp(v4.into(), &client)
+                        self.tracker_one_request_udp(v4.into(), client, last)
                             .instrument(trace_span!("udp request", addr=?v4)),
-                        self.tracker_one_request_udp(v6.into(), &client)
+                        self.tracker_one_request_udp(v6.into(), client, last)
                             .instrument(trace_span!("udp request", addr=?v6))
                     );
                     sleep_interval = Some(
@@ -393,6 +463,7 @@ impl TrackerComms {
         &self,
         addr: SocketAddr,
         client: &UdpTrackerClient,
+        last: &LastAnswer,
     ) -> anyhow::Result<Duration> {
         use tracker_comms_udp::*;
 
@@ -421,6 +492,7 @@ impl TrackerComms {
 
         match client.announce(addr, request).await {
             Ok(response) => {
+                last.is_now();
                 trace!(len = response.addrs.len(), "received announce response");
                 for addr in response.addrs {
                     self.tx.send(addr).await.context("rx closed")?;
@@ -431,6 +503,10 @@ impl TrackerComms {
             }
             Err(e) => {
                 debug!(?addr, "error reading announce response: {e:#}");
+                // "No" is an answer too; that nothing went out or came back is none.
+                if !e.is::<std::io::Error>() && !e.is::<tokio::time::error::Elapsed>() {
+                    last.is_now();
+                }
                 Err(e)
             }
         }

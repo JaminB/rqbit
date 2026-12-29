@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: test hooks of the test seeders; a peer over a pipe.
+// Modified by JaminB, 2026: test hooks of the test seeders; a peer over a pipe; no dial while the way out is shut.
 
 use std::{
     net::SocketAddr,
@@ -237,24 +237,39 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .connect_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
 
-        let now = Instant::now();
-        let (ckind, mut read, mut write): (_, BoxAsyncReadVectored, BoxAsyncWrite) = match pipe {
+        let mut now = Instant::now();
+        // `_way`: the number the way out had for the dial, for whoever ends the connection at a change. A peer in this
+        // process has none.
+        let (_way, ckind, mut read, mut write): (
+            Option<u64>,
+            _,
+            BoxAsyncReadVectored,
+            BoxAsyncWrite,
+        ) = match pipe {
             Some(pipe) => {
                 let (r, w) = tokio::io::split(pipe);
                 (
+                    None,
                     ConnectionKind::Local,
                     Box::new(r.into_vectored_compat()),
                     Box::new(w),
                 )
             }
-            None => {
-                with_timeout(
+            // While the way out is shut this waits, and no failure of the peer is counted.
+            None => loop {
+                self.connector.ready().await;
+                now = Instant::now();
+                let connected = with_timeout(
                     "connecting",
                     connect_timeout,
                     self.connector.connect(self.addr),
                 )
-                .await?
-            }
+                .await;
+                if !matches!(connected, Err(Error::Shut)) {
+                    let (way, kind, read, write) = connected?;
+                    break (Some(way), kind, read, write);
+                }
+            },
         };
 
         async move {

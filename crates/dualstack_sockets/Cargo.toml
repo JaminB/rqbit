@@ -17,7 +17,8 @@ axum = { version = "0.8.4", default-features = false, optional = true, features 
 backon = "1.5.1"
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2.0.12"
-tokio = { version = "1.45.1", features = ["net"] }
+# Modified by JaminB, 2026: `sync`, for the way out.
+tokio = { version = "1.45.1", features = ["net", "sync"] }
 tracing = "0.1.41"
 network-interface = { version = "2" }
 futures = "0.3.31"
@@ -30,6 +31,7 @@ tokio = { version = "1.45.1", features = [
     "rt-multi-thread",
     "io-util",
     "time",
+    "test-util",
 ] }
 tracing = "0.1.41"
 bstr = "1.12.0"
