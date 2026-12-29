@@ -7,7 +7,6 @@ mod adapter;
 mod bind_device;
 mod connect;
 mod cut;
-mod cut;
 mod error;
 mod multicast;
 mod traits;
