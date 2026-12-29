@@ -260,6 +260,9 @@ impl StreamConnector {
     /// `talk` over a connection made under the number `n`, or `Error::Shut` at the next change. The caller drops the
     /// connection then.
     pub async fn while_at<T>(&self, n: u64, talk: impl Future<Output = Result<T>>) -> Result<T> {
+        if self.bind_device.is_none() {
+            return talk.await;
+        }
         self.way.race(n, talk).await.map_err(|_| Error::Shut)?
     }
 

@@ -145,12 +145,21 @@ impl<S> MaybeDualstackSocket<S> {
 
     /// What the system answered to a send.
     pub(crate) fn sent(&self, r: std::io::Result<usize>) -> std::io::Result<usize> {
-        if let (Err(e), Some(adapter)) = (&r, self.adapter())
+        if let Err(e) = &r
             && e.kind() != std::io::ErrorKind::WouldBlock
         {
-            adapter.look();
+            self.look_at_adapter();
         }
         r
+    }
+
+    /// After an error. Never while the way out is held: it is told.
+    fn look_at_adapter(&self) {
+        if let Some(tied) = &self.tied
+            && tied.adapter.as_ref().is_some_and(|a| a.look())
+        {
+            tied.count_gone();
+        }
     }
 }
 
@@ -568,9 +577,9 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
             ) {
                 (Err(_), _) => {}
                 // That of an adapter that is off or gone lasts. The caller would end, or go round and round.
-                (Ok(Err(e)), Some(adapter)) if !is_datagram_error(&e) => {
+                (Ok(Err(e)), Some(_)) if !is_datagram_error(&e) => {
                     debug!("error receiving: {e:#}");
-                    adapter.look();
+                    sock.look_at_adapter();
                     let change = way.race(n, std::future::pending::<()>());
                     let _ = tokio::time::timeout(RECEIVE_AGAIN, change).await;
                 }
@@ -618,7 +627,10 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
         let newest = self.newest();
         let sock = newest.as_deref().unwrap_or(self);
         let target = sock.convert_addr_for_send(target)?;
-        let _open = sock.hold()?;
-        send(&sock.socket, target).map(|r| sock.sent(r))
+        let sent = {
+            let _open = sock.hold()?;
+            send(&sock.socket, target)
+        };
+        sent.map(|r| sock.sent(r))
     }
 }

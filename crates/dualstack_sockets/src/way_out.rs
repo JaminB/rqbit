@@ -43,6 +43,7 @@ pub(crate) struct State {
     open: bool,
     tie: Tie,
     aside: u64,
+    gone: u64,
 }
 
 impl State {
@@ -71,6 +72,7 @@ impl WayOut {
             open,
             tie,
             aside: 0,
+            gone: 0,
         };
         Self(Arc::new(watch::Sender::new(state)))
     }
@@ -124,10 +126,24 @@ impl WayOut {
         self.0.borrow().aside
     }
 
+    /// How many sockets found, after an error, that their adapter is gone or has another number. Each sends nothing until
+    /// the next change. An adapter that is back before anybody looked shows here only.
+    pub fn gone(&self) -> u64 {
+        self.0.borrow().gone
+    }
+
     pub(crate) fn count_aside(&self) {
+        self.count(|s| s.aside += 1);
+    }
+
+    pub(crate) fn count_gone(&self) {
+        self.count(|s| s.gone += 1);
+    }
+
+    /// Nobody who waits for a change is woken.
+    fn count(&self, count: impl FnOnce(&mut State)) {
         self.0.send_if_modified(|s| {
-            s.aside += 1;
-            // Nobody who waits for a change is woken.
+            count(s);
             false
         });
     }
@@ -271,6 +287,10 @@ impl Tied {
     /// That of the way out, not that of the thing.
     pub fn tie(&self) -> Tie {
         self.way.tie()
+    }
+
+    pub(crate) fn count_gone(&self) {
+        self.way.count_gone();
     }
 
     /// Before the socket's `bind`, if the tie is an adapter.

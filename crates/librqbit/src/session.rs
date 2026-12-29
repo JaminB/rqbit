@@ -939,7 +939,7 @@ impl Session {
                         {
                             let this = session.clone();
                             async move {
-                                this.task_listener(tcp, again, max_pending_incoming_handshake_checks)
+                                this.task_listener(tcp, listen.way, again, max_pending_incoming_handshake_checks)
                                     .await
                             }
                         },
@@ -950,15 +950,14 @@ impl Session {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;
                     // It is dialled from too, and mute while shut.
-                    let same = utp.clone();
-                    let again = move || Ok(same.clone());
+                    let again = move || Ok(utp.clone());
                     session.spawn(
                         debug_span!(parent: session.rs(), "utp_listen", addr = ?listen.addr),
                         "utp_listen",
                         {
                             let this = session.clone();
                             async move {
-                                this.task_listener(utp, again, max_pending_incoming_handshake_checks)
+                                this.task_listener(None, listen.way, again, max_pending_incoming_handshake_checks)
                                     .await
                             }
                         },
@@ -1103,7 +1102,9 @@ impl Session {
     /// one, under the tie of then.
     async fn task_listener<A: Accept>(
         self: Arc<Self>,
-        first: A,
+        // Made while the way out had the number `made`.
+        first: Option<A>,
+        made: u64,
         again: impl Fn() -> anyhow::Result<A>,
         max_pending_incoming_handshake_checks: usize,
     ) -> anyhow::Result<()> {
@@ -1111,13 +1112,12 @@ impl Session {
         let session = Arc::downgrade(&self);
         drop(self);
 
-        let mut first = Some(first);
+        // Under another number it may have another tie.
+        let mut first = first.filter(|_| way.now().ok() == Some(made));
         loop {
-            if way.now().is_err() {
-                first = None;
-            }
             let n = way.ready().await;
-            let l = match first.take().map_or_else(&again, Ok) {
+            let first = first.take().filter(|_| n == made);
+            let l = match first.map_or_else(&again, Ok) {
                 Ok(l) => l,
                 Err(e) => {
                     warn!("error listening again: {e:#}");

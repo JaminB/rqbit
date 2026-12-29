@@ -80,7 +80,9 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 - What is under way when it is shut is dropped: a dial, a tracker's answer, a DHT query, and every connection to a peer,
   dialled or accepted, directly or through the proxy. So it is at every change, also from open to open. A dialled peer is dialled
   anew at the opening, at once and without a failure counted.
+- This happens within moments: the system may send until then what it holds, under a tie only by its adapter.
 - What the system has not sent yet of such a connection is thrown away. Closing it sends one last packet (RST) after the shut, and a name being looked up as the way is shut may still be asked for some seconds.
+- A connection that had ended before the shut may still send what the system had taken for it.
 - No connection to a tracker is kept after its answer.
 - The way out also has a tie, `Tie`: any adapter, a certain one, or one not known yet. Each socket remembers the tie it was
   made with and sends nothing while the way out has another one. For the DHT, the UDP trackers and uTP a new socket is made at
@@ -92,11 +94,14 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 - Held to an adapter, on Windows, macOS and Linux, a socket is an IPv4 socket bound to the adapter's address and tied to the
   adapter itself (`IP_UNICAST_IF`, `IP_BOUND_IF`, `SO_BINDTODEVICE`), whatever address was asked for. IPv6 destinations are refused. The
   adapter's number is looked up by its name for each socket. A connection that turns out to have another address is closed and
-  counted (`WayOut::aside`): a VPN program or a firewall can turn one round.
+  counted (`WayOut::aside`): a VPN program or a firewall can turn one round. On Linux this needs kernel 5.7 or `CAP_NET_RAW`;
+  without it nothing is sent.
+- **Names are held only by the caller's resolver** (`SessionOptions::resolver`): without one they are asked of the system, which
+  may ask by another adapter. Nobody may offer a tie to an adapter as protection without giving a resolver.
 - A socket that cannot be held to its adapter, or whose adapter is not known yet, sends nothing until the next change and is
   bound to loopback; so a listener made then is not reached from outside.
-- After an error the socket looks whether its adapter is still there under the same number, and if not it sends nothing any
-  more. A failed receive waits for the next change of the way out, or 5 seconds, and ends neither the DHT nor a loop.
+- After an error the socket looks whether its adapter is still there under the same number, and if not it sends nothing until
+  the next change, and is counted (`WayOut::gone`): whoever holds the way out has to read that and set the tie again. A failed receive waits for the next change of the way out, or 5 seconds, and ends neither the DHT nor a loop.
 - Local discovery is for the home network: under a tie to an adapter, or to one not known yet, it joins no group and sends
   nothing. Its list of adapters is read when its socket is made. So an adapter that comes up later, as a VPN's does, is not
   joined, and a session made anew reads the list anew: this socket alone does not follow the tie.
@@ -111,12 +116,13 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 - `bind_device_name` works as before, and not together with `way_out`. A session refuses it on Windows as before, though the
   socket crate can do it there now: trackers over HTTP would go by any adapter.
 - A magnet added while it is shut waits for its peers without an end: its caller needs a way to give up.
-- While it is shut there is no TCP listener, so the system answers no caller. At the opening it is made again at the same
+- While it is shut there is no TCP listener, so the system answers no caller. (One is made for a moment in a session made shut,
+  to learn the port.) At the opening it is made again at the same
   port, under the tie of then; if another program has taken the port, it is tried again every 10 seconds. The uTP socket stays and
   answers nothing. A port that the router forwards by UPnP stays so until the router forgets it.
 
 Without `way_out` nothing is asked or waited for. Changed for this: `crates/dht`, `crates/tracker_comms`,
-`crates/librqbit_lsd`, the session, the connector and the peer connection of `crates/librqbit`, and one field in
+`crates/librqbit_lsd`, the session, the connector and the peer connection of `crates/librqbit`, and two fields in
 `crates/rqbit/src/main.rs`. No longer public in the socket crate: `BindDevice::index`, `name` and `bind_sref`.
 
 ## Nothing beside the proxy

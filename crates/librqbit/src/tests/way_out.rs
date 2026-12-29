@@ -800,12 +800,27 @@ async fn a_session_made_shut_answers_no_caller() {
     let (session, torrent) = listening(&world, &way, vec![]).await;
     let addr = session.listen_addr().unwrap();
     assert_ne!(addr.port(), 0);
-    sleep(Duration::from_millis(200)).await;
     TcpStream::connect(addr).await.expect_err("answered");
     way.set_open(Tie::None);
     sleep(Duration::from_millis(500)).await;
     let mut stream = TcpStream::connect(addr).await.unwrap();
     shake_hands(&mut stream, torrent.info_hash()).await;
+    session.stop().await;
+}
+
+/// The first listener was made for no tie, on every address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_from_before_a_change_is_not_kept() {
+    let world = World::new().await;
+    let way = WayOut::open(Tie::None);
+    let (session, torrent) = listening(&world, &way, vec![]).await;
+    let addr = session.listen_addr().unwrap();
+    way.set_open(loopback(1));
+    sleep(Duration::from_millis(500)).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    shake_hands(&mut stream, torrent.info_hash()).await;
+    way.set_open(loopback(2));
+    ends_within_a_second(&mut stream).await;
     session.stop().await;
 }
 

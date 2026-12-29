@@ -31,7 +31,10 @@ pub(crate) fn bind_tcp(
 }
 
 pub(crate) struct ListenResult {
-    pub tcp_socket: Option<TcpListener>,
+    /// Without the listener if it was made shut, when only its port was wanted: the system would answer callers.
+    pub tcp_socket: Option<Option<TcpListener>>,
+    /// The number of the way out before they were made.
+    pub way: u64,
     pub ipv4_only: bool,
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     #[cfg_attr(not(feature = "upnp"), allow(dead_code))]
@@ -113,6 +116,11 @@ impl ListenerOptions {
         #[cfg(not(feature = "utp"))]
         let _ = (parent_span, cancellation_token);
 
+        let way = bind_device
+            .map(|bd| bd.way().any())
+            .unwrap_or_default();
+        let number = way.number();
+
         let mut listen_addr = if self.ipv4_only {
             if self.listen_addr.is_ipv6() && self.listen_addr.ip().is_unspecified() {
                 // Force to IPv4 unspecified if IPv6 unspecified was requested but we are v4 only
@@ -132,7 +140,7 @@ impl ListenerOptions {
                 "Listening on TCP {:?} for incoming peer connections",
                 listen_addr
             );
-            Some(listener)
+            Some(way.now().is_ok().then_some(listener))
         } else {
             None
         };
@@ -178,6 +186,7 @@ impl ListenerOptions {
         };
         Ok(ListenResult {
             tcp_socket,
+            way: number,
             ipv4_only: self.ipv4_only,
             utp_socket,
             announce_port,

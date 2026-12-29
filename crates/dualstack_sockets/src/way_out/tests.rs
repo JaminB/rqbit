@@ -378,13 +378,22 @@ async fn an_error_mutes_a_socket_only_if_its_adapter_is_gone() {
     assert_eq!(sock.send_to(b"ab", to).await.unwrap(), 2);
     assert_hears(&at, 1).await;
 
+    assert_eq!(way.gone(), 0);
+
     // Its number is another one now.
     let adapter = sock.tied.as_mut().unwrap().adapter.as_mut().unwrap();
     let adapter = std::sync::Arc::get_mut(adapter).unwrap();
     adapter.index = adapter.index.checked_add(9999).unwrap();
-    sock.send_to(&too_long, to).await.unwrap_err();
+    // By a way that holds the way out as it sends.
+    poll_fn(|cx| sock.poll_send_to(cx, &too_long, to))
+        .await
+        .unwrap_err();
     assert_all_shut(every_send(&sock, to).await);
     assert_silent(&at).await;
+    assert_eq!(way.gone(), 1);
+    // The same tie again, as the gate saw no change.
+    way.set_open(loopback(1));
+    assert_eq!(sock.send_to(b"ab", to).await.unwrap(), 2);
 }
 
 /// Else the DHT would end with it, and the loop of the UDP trackers would go round without a pause. The error is that of a
