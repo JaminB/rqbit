@@ -21,7 +21,7 @@ impl reqwest::dns::Resolve for ForReqwest {
         let found = self.0.resolve(name.as_str());
         Box::pin(async move {
             // `reqwest` puts the port in.
-            let addrs = found.await?.into_iter().map(|ip| (ip, 0).into());
+            let addrs = found.await?.into_iter().map(|ip| (ip, 0u16).into());
             Ok(Box::new(addrs) as reqwest::dns::Addrs)
         })
     }
