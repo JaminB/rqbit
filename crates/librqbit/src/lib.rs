@@ -60,6 +60,7 @@ pub mod http_api_client;
 #[cfg(any(feature = "http-api", feature = "http-api-client"))]
 pub mod http_api_types;
 #[cfg_attr(not(feature = "blocklist"), path = "ip_ranges_off.rs")]
+mod http_client;
 mod ip_ranges;
 pub mod limits;
 mod listen;

@@ -83,8 +83,10 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 - What the system has not sent yet of such a connection is thrown away. Closing it sends one last packet (RST) after the shut, and a name being looked up as the way is shut may still be asked for some seconds.
 - No connection to a tracker is kept after its answer.
 - The way out also has a tie, `Tie`: any adapter, a certain one, or one not known yet. Each socket remembers the tie it was
-  made with and sends nothing while the way out has another one. Trackers over HTTP and the proxy are not asked under a tie
-  to an adapter: `proxy_url` under such a tie finds no peer and says nothing.
+  made with and sends nothing while the way out has another one. The proxy is not
+  asked under a tie to an adapter: `proxy_url` under such a tie finds no peer and says nothing.
+- For HTTP there is a client for each tie. Held to an adapter it is bound to the adapter's address and, but on Windows, tied to
+  the adapter; it reads no proxy from the environment. Without such a tie it reads one, as before.
 - Held to an adapter, on Windows, macOS and Linux, a socket is an IPv4 socket bound to the adapter's address and tied to the
   adapter itself (`IP_UNICAST_IF`, `IP_BOUND_IF`, `SO_BINDTODEVICE`), whatever address was asked for. IPv6 destinations are refused. The
   adapter's number is looked up by its name for each socket. A connection that turns out to have another address is closed and

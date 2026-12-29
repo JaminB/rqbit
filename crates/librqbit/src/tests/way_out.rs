@@ -18,11 +18,13 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     time::{sleep, timeout},
 };
+use tracker_comms::HttpClient;
 
 use crate::{
     AddTorrent, AddTorrentOptions, ConnectionOptions, CreateTorrentOptions, DhtSessionConfig,
     Error, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig, Tie, WayOut,
     create_torrent,
+    http_client::HttpClientOptions,
     peer_info_reader::read_metainfo_from_peer,
     spawn_utils::BlockingSpawner,
     stream_connect::{SocksProxyConfig, StreamConnector, StreamConnectorArgs},
@@ -285,6 +287,99 @@ async fn no_idle_connection_outlives_an_answer() {
     let end = timeout(Duration::from_secs(1), asked.read(&mut [0; 99])).await;
     assert!(matches!(end.expect("kept"), Ok(0) | Err(_)));
     session.stop().await;
+}
+
+/// The adapter every system has.
+fn loopback(seen: u64) -> Tie {
+    Tie::Device {
+        name: if cfg!(windows) {
+            "Loopback Pseudo-Interface 1"
+        } else if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        }
+        .into(),
+        v4: Ipv4Addr::LOCALHOST,
+        v6: None,
+        seen,
+    }
+}
+
+fn http_client(way: &WayOut) -> HttpClient {
+    let options = HttpClientOptions {
+        proxy_url: None,
+        bind_device_name: None,
+        user_agent: "test".to_owned(),
+        has_way_out: true,
+    };
+    HttpClient::new(way.any(), move |tie| options.make(tie)).unwrap()
+}
+
+/// Whether it hears of a request within two seconds. The answer is not awaited.
+async fn is_asked(at: &TcpListener, http: &HttpClient, url: &str) -> bool {
+    let request = http.get().unwrap().get(url).send();
+    tokio::select! {
+        r = at.accept() => r.is_ok(),
+        _ = async { request.await.err(); std::future::pending::<()>().await } => false,
+        () = sleep(Duration::from_secs(2)) => false,
+    }
+}
+
+#[tokio::test]
+async fn the_tracker_client_is_tied_and_follows_the_tie() {
+    let tracker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}/announce", tracker.local_addr().unwrap());
+    let Tie::Device { name, v6, seen, .. } = loopback(1) else {
+        unreachable!()
+    };
+    // For documentation: no adapter has it.
+    let v4 = Ipv4Addr::new(192, 0, 2, 7);
+    let not_there = Tie::Device { name, v4, v6, seen };
+    let way = WayOut::open(not_there.clone());
+    let http = http_client(&way);
+    for (tie, reached) in [
+        (not_there.clone(), false),
+        (loopback(2), true),
+        (not_there, false),
+        (Tie::None, true),
+    ] {
+        way.set_open(tie.clone());
+        assert_eq!(is_asked(&tracker, &http, &url).await, reached, "{tie:?}");
+    }
+}
+
+/// In a process of its own, since the environment is one for all tests.
+#[test]
+fn a_tied_client_ignores_the_environments_proxy() {
+    let proxy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let test = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["with_a_proxy_in_the_environment", "--ignored"])
+        .env(
+            "HTTP_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        )
+        .env_remove("NO_PROXY")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&test.stdout);
+    assert!(test.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "{said}");
+    // Once, by the client without a tie.
+    proxy.set_nonblocking(true).unwrap();
+    proxy.accept().unwrap();
+    assert!(proxy.accept().is_err());
+}
+
+#[tokio::test]
+#[ignore = "started by a_tied_client_ignores_the_environments_proxy"]
+async fn with_a_proxy_in_the_environment() {
+    let tracker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}/announce", tracker.local_addr().unwrap());
+    for (tie, reached) in [(Tie::None, false), (loopback(1), true)] {
+        let http = http_client(&WayOut::open(tie));
+        assert_eq!(is_asked(&tracker, &http, &url).await, reached);
+    }
 }
 
 /// With a listener and local discovery too, and under each tie: a bind is no reason to fail.

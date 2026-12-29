@@ -20,7 +20,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{TrackerComms, UdpTrackerClient, tracker_comms::LOOKUPS};
+use crate::{HttpClient, TrackerComms, UdpTrackerClient, tracker_comms::LOOKUPS};
 
 const SOON: Duration = Duration::from_secs(10);
 const SILENT: Duration = Duration::from_secs(1);
@@ -61,6 +61,10 @@ async fn announce(way: &WayOut, trackers: &[String]) {
         .await
         .unwrap();
     let trackers: HashSet<_> = trackers.iter().map(|t| t.parse().unwrap()).collect();
+    let http = HttpClient::new(way.untied(), |_| {
+        Ok(reqwest::Client::builder().no_proxy().build()?)
+    })
+    .unwrap();
     let mut peers = TrackerComms::start(
         Default::default(),
         Default::default(),
@@ -68,8 +72,7 @@ async fn announce(way: &WayOut, trackers: &[String]) {
         Box::new(()),
         None,
         4240,
-        reqwest::Client::builder().no_proxy().build().unwrap(),
-        way.untied(),
+        Arc::new(http),
         Some(udp),
     )
     .unwrap();

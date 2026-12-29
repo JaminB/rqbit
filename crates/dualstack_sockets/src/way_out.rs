@@ -219,6 +219,11 @@ impl Tied {
         Ok(self.hold()?.number)
     }
 
+    /// That of the way out, not that of the thing.
+    pub fn tie(&self) -> Tie {
+        self.way.tie()
+    }
+
     /// Before the socket's `bind`, if the tie is an adapter.
     pub(crate) fn hold_to_adapter(&mut self, sock: &socket2::Socket, is_v6: bool) -> Result<()> {
         if let Some(Tie::Device { name, .. }) = &self.tie {

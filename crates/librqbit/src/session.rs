@@ -21,6 +21,7 @@ use crate::{
     create_torrent,
     create_torrent_file::CreateTorrentResult,
     dht_utils::{ReadMetainfoResult, read_metainfo_from_peer_receiver},
+    http_client::HttpClientOptions,
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig},
     listen::{Accept, ListenerOptions, bind_tcp},
@@ -72,7 +73,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{TrackerComms, UdpTrackerClient};
+use tracker_comms::{HttpClient, TrackerComms, UdpTrackerClient};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -119,9 +120,7 @@ pub struct Session {
     listen_addr: Option<SocketAddr>,
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
-    reqwest_client: reqwest::Client,
-    /// The way out, as the sockets of `reqwest_client` see it.
-    http_way: Tied,
+    http: Arc<HttpClient>,
     /// None behind a proxy, which carries no UDP.
     udp_tracker_client: Option<UdpTrackerClient>,
     disable_trackers: bool,
@@ -166,23 +165,18 @@ fn is_bare_info_hash(s: &str) -> bool {
 }
 
 /// A list on the network cannot be had while the way out is shut. The session is refused then, never made without it.
-async fn load_ip_ranges(
-    way: &Tied,
-    client: &reqwest::Client,
-    url: &str,
-) -> anyhow::Result<IpRanges> {
-    let load = IpRanges::load_from_url(client, url);
+async fn load_ip_ranges(http: &HttpClient, url: &str) -> anyhow::Result<IpRanges> {
+    let client = http.get()?;
+    let load = IpRanges::load_from_url(&client, url);
     if url.starts_with("file:") {
         return load.await;
     }
-    way.once(load).await?
+    http.way().once(load).await?
 }
 
-async fn torrent_from_url(
-    reqwest_client: &reqwest::Client,
-    url: &str,
-) -> anyhow::Result<ParsedTorrentFile> {
-    let response = reqwest_client
+async fn torrent_from_url(http: &HttpClient, url: &str) -> anyhow::Result<ParsedTorrentFile> {
+    let response = http
+        .get()?
         .get(url)
         .send()
         .await
@@ -696,12 +690,6 @@ impl Session {
                 (None, Some(way)) => Some(way.into()),
                 (None, None) => None,
             };
-            // The HTTP client is not tied by the way out's tie, so it may be used only while there is none.
-            let http_way = bind_device
-                .as_ref()
-                .map(|bd| bd.way().untied())
-                .unwrap_or_default();
-
             let listen_result = if let Some(listen_opts) = opts.listen.take() {
                 Some(
                     listen_opts
@@ -817,47 +805,20 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let reqwest_client = {
-                let builder = if let Some(proxy_url) = proxy_url {
-                    // Whichever was asked for, no tracker's name is looked up beside the proxy.
-                    let mut proxy_url =
-                        url::Url::parse(proxy_url).context("error parsing the proxy URL")?;
-                    if proxy_url.set_scheme("socks5h").is_err() {
-                        bail!("error setting the scheme of the proxy URL");
-                    }
-                    let proxy = reqwest::Proxy::all(proxy_url.as_str())
-                        .context("error creating socks5 proxy for HTTP")?;
-                    reqwest::Client::builder().proxy(proxy)
-                } else {
-                    #[allow(unused_mut)]
-                    let mut b = reqwest::Client::builder();
-                    #[cfg(not(windows))]
-                    if let Some(bd) = opts.bind_device_name.as_ref() {
-                        b = b.interface(bd);
-                    }
-                    b
+            let http = {
+                let options = HttpClientOptions {
+                    proxy_url: proxy_url.cloned(),
+                    bind_device_name: opts.bind_device_name.clone(),
+                    user_agent: client_name_and_version.clone(),
+                    has_way_out: opts.way_out.is_some(),
                 };
-
-                // On both paths above: with a proxy the certificate is checked here too.
-                #[cfg(all(
-                    target_os = "android",
-                    any(feature = "rust-tls", feature = "default-tls")
-                ))]
-                let builder = builder.tls_backend_preconfigured(
-                    crate::mozilla_roots::client_config().context("error configuring TLS")?,
-                );
-
-                // An idle connection would go on telling a tracker that we are there while the way out is shut.
-                let builder = if opts.way_out.is_some() {
-                    builder.pool_max_idle_per_host(0)
-                } else {
-                    builder
+                let way = match &bind_device {
+                    // Its dial to the proxy is not tied.
+                    Some(bd) if proxy_url.is_some() => bd.way().untied(),
+                    Some(bd) => bd.way().any(),
+                    None => Tied::default(),
                 };
-
-                builder
-                    .user_agent(&client_name_and_version)
-                    .build()
-                    .context("error building HTTP(S) client")?
+                Arc::new(HttpClient::new(way, move |tie| options.make(tie))?)
             };
 
             let stream_connector = Arc::new(
@@ -874,7 +835,7 @@ impl Session {
 
             let blocklist = if let Some(blocklist_url) = opts.blocklist_url {
                 info!(url = blocklist_url, "loading p2p blocklist");
-                let bl = load_ip_ranges(&http_way, &reqwest_client, &blocklist_url)
+                let bl = load_ip_ranges(&http, &blocklist_url)
                     .await
                     .with_context(|| format!("error reading blocklist from {blocklist_url}"))?;
                 info!(len = bl.len(), "loaded blocklist");
@@ -885,7 +846,7 @@ impl Session {
 
             let allowlist = if let Some(allowlist_url) = opts.allowlist_url {
                 info!(url = allowlist_url, "loading p2p allowlist");
-                let al = load_ip_ranges(&http_way, &reqwest_client, &allowlist_url)
+                let al = load_ip_ranges(&http, &allowlist_url)
                     .await
                     .with_context(|| format!("error reading allowlist from {allowlist_url}"))?;
                 info!(len = al.len(), "loaded allowlist");
@@ -934,8 +895,7 @@ impl Session {
                 announce_port: listen_result.as_ref().and_then(|l| l.announce_port),
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
-                reqwest_client,
-                http_way: http_way.clone(),
+                http,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -1000,7 +960,12 @@ impl Session {
                     && let Some(announce_port) = listen.announce_port
                 {
                     info!(port = announce_port, "starting UPnP port forwarder");
-                    let (way, bind_device) = (http_way, bind_device.clone());
+                    let bind_device = bind_device.clone();
+                    // Its sockets are not tied.
+                    let way = bind_device
+                        .as_ref()
+                        .map(|bd| bd.way().untied())
+                        .unwrap_or_default();
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
                         "upnp_forward",
@@ -1326,8 +1291,9 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            self.http_way
-                                .once(torrent_from_url(&self.reqwest_client, &url))
+                            self.http
+                                .way()
+                                .once(torrent_from_url(&self.http, &url))
                                 .await??
                         }
                         AddTorrent::Url(url) => {
@@ -1784,8 +1750,7 @@ impl Session {
             Box::new(tracker_rx_stats),
             force_tracker_interval,
             self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
-            self.http_way.clone(),
+            self.http.clone(),
             self.udp_tracker_client.clone(),
         );
 
