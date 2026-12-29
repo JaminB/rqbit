@@ -660,7 +660,7 @@ impl Session {
                 warn!("uploading disabled");
             }
 
-            let bind_device = match (opts.bind_device_name.as_ref(), opts.way_out.take()) {
+            let bind_device = match (opts.bind_device_name.as_ref(), opts.way_out.clone()) {
                 (Some(_), Some(_)) => bail!("way_out and bind_device_name exclude each other"),
                 (Some(name), None) => Some(
                     BindDevice::new_from_name(name)

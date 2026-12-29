@@ -40,6 +40,11 @@ impl BindDevice {
         Err(Error::BindDeviceNotSupported)
     }
 
+    /// By upstream's name, not by a way out that its holder can shut.
+    pub fn is_named(&self) -> bool {
+        self.named.is_some()
+    }
+
     pub fn way(&self) -> &WayOut {
         &self.way
     }

@@ -153,7 +153,7 @@ impl StreamConnector {
             config.utp_socket.is_some(),
         ) {
             // Whoever holds a way out may open one later.
-            (false, false, false) if config.bind_device.is_none() => {
+            (false, false, false) if config.bind_device.as_ref().is_none_or(|d| d.is_named()) => {
                 bail!("no way to connect to peers, enable TCP, uTP or socks proxy")
             }
             _ => {

@@ -384,6 +384,17 @@ async fn whoever_holds_a_way_out_needs_no_way_to_connect() {
         ..Default::default()
     };
     assert!(StreamConnector::new(none(None)).await.is_err());
+    // `bind_device_name` is no such thing.
+    #[cfg(unix)]
+    {
+        let name = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let named = librqbit_dualstack_sockets::BindDevice::new_from_name(name).unwrap();
+        assert!(StreamConnector::new(none(Some(named))).await.is_err());
+    }
     let way = WayOut::shut(Tie::None);
     assert!(StreamConnector::new(none(Some(way.into()))).await.is_ok());
 }
@@ -481,7 +492,7 @@ async fn first_peer_as_before() {
         t
     });
     println!("4 MiB from one peer: {without:?} without a way out, {with:?} with an open one");
-    assert!(with[2] < without[2] * 2 + Duration::from_secs(2));
+    assert!(with[2] < without[2] * 2 + Duration::from_millis(300));
 }
 
 async fn seeder(files: &Path, torrent: &[u8], listen_addr: SocketAddr) -> Arc<Session> {

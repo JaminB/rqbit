@@ -4,14 +4,17 @@ use std::{
     collections::HashSet,
     io::Write,
     net::Ipv4Addr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
     time::Duration,
 };
 
 use futures::StreamExt;
 use librqbit_dualstack_sockets::{Tie, WayOut};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
     time::timeout,
 };
@@ -133,4 +136,105 @@ async fn a_request_under_way_is_dropped_at_a_change() {
     let end = timeout(SOON, asked.read(&mut [0; 4096])).await.unwrap();
     assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
     assert!(timeout(SILENT, http.accept()).await.is_err());
+    // It had no answer, so it is made again at once.
+    way.set_open(Tie::None);
+    timeout(SOON, http.accept()).await.unwrap().unwrap();
+}
+
+/// Of a tracker that answers, and of one that says no.
+fn count_http(tracker: TcpListener, answer: &'static str) -> Arc<AtomicUsize> {
+    let times = Arc::new(AtomicUsize::new(0));
+    tokio::spawn({
+        let times = times.clone();
+        async move {
+            loop {
+                let (mut asked, _) = tracker.accept().await.unwrap();
+                let _ = asked.read(&mut [0; 4096]).await;
+                times.fetch_add(1, SeqCst);
+                let _ = asked.write_all(answer.as_bytes()).await;
+            }
+        }
+    });
+    times
+}
+
+/// Announces only. Every second one gets a no.
+fn count_udp(tracker: UdpSocket) -> Arc<AtomicUsize> {
+    let times = Arc::new(AtomicUsize::new(0));
+    tokio::spawn({
+        let times = times.clone();
+        async move {
+            let mut buf = [0; 999];
+            loop {
+                let (_, from) = tracker.recv_from(&mut buf).await.unwrap();
+                let connects = buf[8..12] == [0; 4];
+                let mut answer = if connects {
+                    vec![0; 16]
+                } else if times.fetch_add(1, SeqCst) % 2 == 0 {
+                    let mut answer = vec![0; 20];
+                    answer[3] = 1;
+                    // Again after 1792 seconds.
+                    answer[10] = 7;
+                    answer
+                } else {
+                    b"\0\0\0\x03....no".to_vec()
+                };
+                answer[4..8].copy_from_slice(&buf[12..16]);
+                tracker.send_to(&answer, from).await.unwrap();
+            }
+        }
+    });
+    times
+}
+
+#[tokio::test]
+async fn many_openings_are_no_many_announces() {
+    const YES: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nd8:intervali1800e12:min intervali1800e5:peers0:e";
+    const NO: &str = "HTTP/1.1 503 No\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    let (mut trackers, mut counts) = (vec![], vec![]);
+    for answer in [YES, NO] {
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        trackers.push(format!("http://{}/a", http.local_addr().unwrap()));
+        counts.push(count_http(http, answer));
+    }
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    trackers.push(format!("udp://{}", udp.local_addr().unwrap()));
+    counts.push(count_udp(udp));
+    let heard = || counts.iter().map(|c| c.load(SeqCst)).collect::<Vec<_>>();
+
+    let way = WayOut::open(Tie::None);
+    announce(&way, &trackers).await;
+    timeout(SOON, async {
+        while heard().contains(&0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        way.set_shut();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        way.set_open(Tie::None);
+    }
+    let before = heard();
+    assert!(before.iter().all(|n| *n <= 2), "{before:?}");
+
+    // And after the minute it is told.
+    tokio::time::pause();
+    for _ in 0..66 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    tokio::time::resume();
+    timeout(SOON, async {
+        while heard()
+            .iter()
+            .zip(&before)
+            .any(|(now, before)| now == before)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{before:?} {:?}", heard()));
 }

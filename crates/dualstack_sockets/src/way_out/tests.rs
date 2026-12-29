@@ -9,7 +9,7 @@ use tokio::time::timeout;
 
 use crate::{
     BindDevice, BindOpts, ConnectOpts, Error, MulticastUdpSocket, PollSendToVectored, Tie,
-    UdpSocket, WayOut, tcp_connect,
+    UdpSocket, WayOut, multicast::JOINS, tcp_connect,
 };
 
 const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -252,6 +252,45 @@ async fn groups_are_joined_at_the_opening() {
     assert!(!sock.joined());
     way.set_open(Tie::None);
     let _ = timeout(SILENT, sock.recv_from(&mut [0; 9])).await;
+    assert!(sock.joined());
+}
+
+/// As after sleep, when the network comes back later than the way out.
+#[tokio::test]
+async fn a_join_that_failed_is_tried_again() {
+    let way = WayOut::shut(Tie::None);
+    let mut sock = MulticastUdpSocket::new(
+        "[::]:1907".parse().unwrap(),
+        "239.255.255.250:1907".parse().unwrap(),
+        "[ff05::c]:1907".parse().unwrap(),
+        None,
+        Some(&way.clone().into()),
+    )
+    .await
+    .unwrap();
+    let mut nics = vec![];
+    sock.swap_nics(&mut nics);
+    way.set_open(Tie::None);
+    let mut buf = [0; 9];
+    // Every wait ends at once.
+    tokio::time::pause();
+    let _ = timeout(Duration::from_secs(90), sock.recv_from(&mut buf)).await;
+    assert_eq!(JOINS.get(), 2);
+    let change = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        way.set_open(Tie::None);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    tokio::select! {
+        _ = sock.recv_from(&mut buf) => panic!("nobody sends"),
+        _ = change => {}
+    }
+    assert_eq!(JOINS.get(), 4);
+    assert!(!sock.joined());
+
+    tokio::time::resume();
+    sock.swap_nics(&mut nics);
+    let _ = timeout(SILENT, sock.recv_from(&mut buf)).await;
     assert!(sock.joined());
 }
 
