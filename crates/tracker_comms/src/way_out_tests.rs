@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{TrackerComms, UdpTrackerClient};
+use crate::{TrackerComms, UdpTrackerClient, tracker_comms::LOOKUPS};
 
 const SOON: Duration = Duration::from_secs(10);
 const SILENT: Duration = Duration::from_secs(1);
@@ -37,11 +37,11 @@ impl Write for Log {
 }
 
 impl Log {
-    fn start(level: tracing::Level) -> (Self, tracing::subscriber::DefaultGuard) {
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
         let log = Self::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(level)
+            .with_max_level(tracing::Level::WARN)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
@@ -50,10 +50,6 @@ impl Log {
 
     fn is_empty(&self) -> bool {
         self.0.lock().unwrap().is_empty()
-    }
-
-    fn has(&self, what: &str) -> bool {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).contains(what)
     }
 }
 
@@ -94,7 +90,7 @@ async fn shut_for_25_hours_then_opened() {
         format!("udp://{}", udp.local_addr().unwrap()),
         format!("http://{}/announce", http.local_addr().unwrap()),
     ];
-    let (log, _guard) = Log::start(tracing::Level::WARN);
+    let (log, _guard) = Log::start();
     let way = WayOut::shut(Tie::None);
     announce(&way, &trackers).await;
     hours_pass(25).await;
@@ -108,18 +104,16 @@ async fn shut_for_25_hours_then_opened() {
     timeout(SOON, http.accept()).await.unwrap().unwrap();
 }
 
-/// (Until a session takes a resolver of its own, that a name was looked up shows in the log.)
+/// (Names of HTTP trackers are looked up by `reqwest`, which takes no resolver of ours yet.)
 #[tokio::test]
 async fn shut_means_no_lookup() {
-    const FAILED: &str = "error resolving tracker";
-    let (log, _guard) = Log::start(tracing::Level::DEBUG);
     let way = WayOut::shut(Tie::None);
     announce(&way, &["udp://tracker.invalid:1".to_owned()]).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(!log.has(FAILED));
+    assert_eq!(LOOKUPS.get(), 0);
     way.set_open(Tie::None);
-    timeout(Duration::from_secs(60), async {
-        while !log.has(FAILED) {
+    timeout(SOON, async {
+        while LOOKUPS.get() == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })

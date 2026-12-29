@@ -107,6 +107,17 @@ enum UdpTrackerResolveResult {
     Two(SocketAddrV4, SocketAddrV6),
 }
 
+/// Every name goes through here, so that a test can count them.
+async fn lookup(name: (&str, u16)) -> std::io::Result<impl Iterator<Item = SocketAddr>> {
+    #[cfg(test)]
+    LOOKUPS.set(LOOKUPS.get() + 1);
+    tokio::net::lookup_host(name).await
+}
+
+// Of one thread, as each of the tests that read it has.
+#[cfg(test)]
+thread_local!(pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 async fn udp_tracker_to_socket_addrs(
     host: url::Host<&str>,
     port: u16,
@@ -117,7 +128,7 @@ async fn udp_tracker_to_socket_addrs(
 
             let mut v4: Option<SocketAddrV4> = None;
             let mut v6: Option<SocketAddrV6> = None;
-            for addr in tokio::net::lookup_host((name, port))
+            for addr in lookup((name, port))
                 .await
                 .with_context(|| format!("error looking up hostname {name}"))?
             {

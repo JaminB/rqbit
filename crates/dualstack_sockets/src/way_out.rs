@@ -178,6 +178,16 @@ impl Tied {
         }
     }
 
+    /// `hold`, if the number is still `n`.
+    pub(crate) fn hold_at(&self, n: u64) -> Result<watch::Ref<'_, State>> {
+        let s = self.hold()?;
+        if s.number == n {
+            Ok(s)
+        } else {
+            Err(Error::Shut)
+        }
+    }
+
     pub(crate) fn is_mute(&self) -> bool {
         self.tie == Some(Tie::Pending)
     }

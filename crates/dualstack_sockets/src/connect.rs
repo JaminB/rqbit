@@ -1,6 +1,11 @@
 // Modified by JaminB, 2026: no connect while the way out is shut.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::{
+    future::poll_fn,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::pin,
+    task::Poll,
+};
 
 use socket2::SockRef;
 
@@ -49,9 +54,14 @@ pub async fn tcp_connect<'a>(
         sref.bind(&bind_addr.into()).map_err(Error::Bind)?;
     }
 
-    let connect = async move { sock.connect(addr).await.map_err(Error::Connect) };
-    match tied {
-        Some((tied, n)) => tied.race(n, connect).await?,
-        None => connect.await,
+    let mut connect = pin!(async move { sock.connect(addr).await.map_err(Error::Connect) });
+    let Some((tied, n)) = tied else {
+        return connect.await;
+    };
+    // The system is asked to connect in the first poll. Once `set_shut` has returned, no connect begins.
+    let first = poll_fn(|cx| Poll::Ready(tied.hold_at(n).map(|_held| connect.as_mut().poll(cx))));
+    match first.await? {
+        Poll::Ready(connected) => connected,
+        Poll::Pending => tied.race(n, connect).await?,
     }
 }

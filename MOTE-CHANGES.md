@@ -77,14 +77,16 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 
 - Shut is a wait, not a failure: no back-off grows, no DHT node counts as bad, nothing is a warning. At each opening
   the bootstrap, the announces and the peers begin anew.
-- What is under way when it is shut is dropped: a dial, a tracker's answer, a DHT query.
+- What is under way when it is shut is dropped: a dial, a tracker's answer, a DHT query. Closing a connection sends its last
+  packet (FIN or RST) after the shut, and a name being looked up as the way is shut may still be asked for some seconds.
+- No connection to a tracker is kept after its answer.
 - The way out also has a tie, `Tie`: any adapter, a certain one, or one not known yet. Each socket remembers the tie it was
   made with and sends nothing while the way out has another one. Held to a certain adapter are so far only what
-  upstream's `bind_device_name` could hold: nothing on Windows, where such a socket stays mute. Trackers over HTTP and the
-  proxy are not asked under such a tie.
+  upstream's `bind_device_name` could hold: nothing on Windows and macOS, where such a socket stays mute. Trackers over HTTP and
+  the proxy are not asked under such a tie: `proxy_url` under a tie finds no peer and says nothing.
 - A torrent from a web address is refused while it is shut, and so is a session with a blocklist or an allowlist from one.
 - `bind_device_name` works as before, and not together with `way_out`.
-- Not covered yet: connections that stand when it is shut, and callers of the listener.
+- Not covered yet: connections that stand when it is shut. And with a listener, callers are served as before.
 
 Without `way_out` nothing is asked or waited for. Changed for this: `crates/dht`, `crates/tracker_comms`,
 `crates/librqbit_lsd`, the session, the connector and the peer connection of `crates/librqbit`, and one field in

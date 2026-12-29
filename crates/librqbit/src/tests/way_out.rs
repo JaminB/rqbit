@@ -108,6 +108,14 @@ impl World {
         .into_bytes();
         answer.extend(body);
         let http_tracker = Heard::connects(answer).await;
+        Self::with(peer, http_tracker).await
+    }
+
+    async fn with_http_tracker(addr: SocketAddr) -> Self {
+        Self::with(Heard::connects(vec![]).await, Heard::new(addr)).await
+    }
+
+    async fn with(peer: Heard, http_tracker: Heard) -> Self {
         let udp_tracker = Heard::datagrams().await;
         let files = create_default_random_dir_with_torrents(1, 65536, Some("way_out"));
         let options = CreateTorrentOptions {
@@ -196,6 +204,14 @@ async fn a_shut_session_sends_nothing(proxy: bool, restored: bool) {
         })
     });
     assert_eq!((count, paused), (1, false));
+    // Not while it is still being checked, which would be a silence of another kind.
+    timeout(Duration::from_secs(60), async {
+        while !session.with_torrents(|t| t.all(|(_, t)| t.live().is_some())) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     sleep(Duration::from_secs(3)).await;
     assert!(
@@ -247,6 +263,24 @@ async fn a_shut_session_sends_nothing_to_its_proxy_for_an_added_torrent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shut_session_sends_nothing_to_its_proxy_for_a_restored_torrent() {
     a_shut_session_sends_nothing(true, true).await;
+}
+
+/// The tracker would keep it; so we end it, and nothing is left that could send once it is shut.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_idle_connection_outlives_an_answer() {
+    let tracker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let world = World::with_http_tracker(tracker.local_addr().unwrap()).await;
+    let session = world.session(&WayOut::open(Tie::None), false).await;
+    world.add(&session).await;
+    let (mut asked, _) = timeout(SOON, tracker.accept()).await.unwrap().unwrap();
+    assert_ne!(asked.read(&mut [0; 4096]).await.unwrap(), 0);
+    asked
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 27\r\nconnection: keep-alive\r\n\r\nd8:intervali1800e5:peers0:e")
+        .await
+        .unwrap();
+    let end = timeout(Duration::from_secs(1), asked.read(&mut [0; 99])).await;
+    assert!(matches!(end.expect("kept"), Ok(0) | Err(_)));
+    session.stop().await;
 }
 
 /// With a listener and local discovery too, and under each tie: a bind is no reason to fail.

@@ -52,13 +52,17 @@ impl BindDevice {
         }
     }
 
-    /// Ties the socket as the way out says now. If that cannot be done the socket is mute.
+    /// Ties the socket as the way out says now. If that cannot be done the socket is mute. So it is on macOS too: an
+    /// option for one family would leave the other free to go by any adapter.
     pub(crate) fn tie(&self, sref: &socket2::Socket, is_v6: bool) -> crate::Result<Tied> {
         let mut tie = self.way.tie();
         self.bind_sref(sref, is_v6)?;
         if let Tie::Device { name, .. } = &tie
-            && let Err(e) =
+            && let Err(e) = if cfg!(target_os = "macos") {
+                Err(Error::BindDeviceNotSupported)
+            } else {
                 Self::new_from_name(name).and_then(|device| device.bind_sref(sref, is_v6))
+            }
         {
             tracing::debug!("a socket could not be tied: {e:#}");
             tie = Tie::Pending;
