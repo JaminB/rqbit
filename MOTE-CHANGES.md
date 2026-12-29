@@ -241,6 +241,12 @@ against 0.64 s, mean 0.83 against 0.80 s (chance alone gives as much in 24 and 6
 against 14 of 100. All ten medians kept their bound. The limit of 1.5 s for any single play does not hold on
 these runners with or without a local peer; it is left as it is.
 
+T1 wastes more there than the table above says: median 4.4 to 6.2 pieces in four runs of 5 rounds, against 1.1 to 2.4 without
+the local peer, and in three of the four a play broke the bound of 5.2 (worst 7.56). `mote-helpers-4`, from before the sockets were
+changed, does the same: 4.5 to 6.1, worst 7.88, one of three runs over ([run](https://github.com/JaminB/rqbit/actions/runs/52446143403)).
+The whole film still came sooner in each run, 1.74 to 1.83 s against 2.15 to 2.24 s. Why the runners differ from the PC of the
+table was not looked into. T2 to T5, T7, T8, T19 to T21 and the two other tests of the gate kept all bounds (T2 five times one round).
+
 The whole workspace, `rqbit` and the desktop app included, was built and tested there with the default features on
 Windows, macOS and Linux the same day ([run](https://github.com/JaminB/rqbit/actions/runs/52440916772)): 390, 389 and
 398 tests passed, none failed; 21, 21 and 22 are ignored. On macOS three more were left out (see `mote.yml`).
