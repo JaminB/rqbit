@@ -14,7 +14,7 @@ use crate::{Error, Result};
 #[derive(Debug)]
 pub(crate) struct Adapter {
     name: String,
-    pub(crate) index: NonZeroU32,
+    index: NonZeroU32,
     gone: AtomicBool,
 }
 
@@ -44,14 +44,20 @@ impl Adapter {
 
 /// Any other error says nothing of the adapter: Linux needs a file handle to look, and there may be none left.
 fn is_no_such_adapter(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::NotFound || e.raw_os_error().is_some_and(|e| sys::NO_SUCH.contains(&e))
+    e.kind() == io::ErrorKind::NotFound
+        || e.raw_os_error().is_some_and(|e| sys::NO_SUCH.contains(&e))
 }
 
 /// The number the system knows the adapter by. It is never kept to make a socket with: on Windows and macOS the very
 /// next adapter gets the number of one that is gone.
 pub(crate) fn index_of(name: &str) -> io::Result<NonZeroU32> {
     #[cfg(test)]
-    LOOKUPS.set(LOOKUPS.get() + 1);
+    {
+        LOOKUPS.set(LOOKUPS.get() + 1);
+        if ARE_GONE.get() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+    }
     // The system would read up to there, and find another name.
     if name.contains('\0') {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -59,9 +65,12 @@ pub(crate) fn index_of(name: &str) -> io::Result<NonZeroU32> {
     NonZeroU32::new(sys::index_of(name)?).ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
-// Of one thread, as each of the tests that read it has.
+// Of one thread, as each of the tests that use them has.
 #[cfg(test)]
-thread_local!(pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+thread_local! {
+    pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ARE_GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Before the socket's `bind` or `connect`. `is_v6`: an IPv6 socket, which may speak IPv4 too.
 pub(crate) fn tie_to(sock: &Socket, name: &str, is_v6: bool) -> Result<NonZeroU32> {
@@ -158,7 +167,9 @@ mod tests {
 
     #[test]
     fn only_no_such_adapter_is_gone() {
-        assert!(is_no_such_adapter(&index_of("no such adapter").unwrap_err()));
+        assert!(is_no_such_adapter(
+            &index_of("no such adapter").unwrap_err()
+        ));
         // No file handle left, and not allowed.
         for e in if cfg!(windows) { [10024, 5] } else { [24, 1] } {
             assert!(!is_no_such_adapter(&io::Error::from_raw_os_error(e)));

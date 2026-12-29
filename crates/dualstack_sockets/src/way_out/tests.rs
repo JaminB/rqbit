@@ -10,7 +10,10 @@ use tokio::time::timeout;
 
 use crate::{
     BindDevice, BindOpts, ConnectOpts, Error, MulticastUdpSocket, PollSendToVectored, Tie,
-    UdpSocket, WayOut, adapter::LOOKUPS, multicast::JOINS, tcp_connect,
+    UdpSocket, WayOut,
+    adapter::{ARE_GONE, LOOKUPS},
+    multicast::JOINS,
+    tcp_connect,
 };
 
 const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -370,7 +373,7 @@ async fn nothing_is_sent_between_the_two_ties() {
 #[tokio::test]
 async fn an_error_mutes_a_socket_only_if_its_adapter_is_gone() {
     let way = WayOut::open(loopback(1));
-    let (mut sock, at) = (socket(&way), listener());
+    let (sock, at) = (socket(&way), listener());
     let to = at.local_addr().unwrap();
     let too_long = vec![0; 70_000];
     // Of this datagram, not of the adapter.
@@ -380,10 +383,7 @@ async fn an_error_mutes_a_socket_only_if_its_adapter_is_gone() {
 
     assert_eq!(way.gone(), 0);
 
-    // Its number is another one now.
-    let adapter = sock.tied.as_mut().unwrap().adapter.as_mut().unwrap();
-    let adapter = std::sync::Arc::get_mut(adapter).unwrap();
-    adapter.index = adapter.index.checked_add(9999).unwrap();
+    ARE_GONE.set(true);
     // By a way that holds the way out as it sends.
     poll_fn(|cx| sock.poll_send_to(cx, &too_long, to))
         .await
@@ -391,7 +391,8 @@ async fn an_error_mutes_a_socket_only_if_its_adapter_is_gone() {
     assert_all_shut(every_send(&sock, to).await);
     assert_silent(&at).await;
     assert_eq!(way.gone(), 1);
-    // The same tie again, as the gate saw no change.
+    // Back, and the same tie again, as the gate saw no change.
+    ARE_GONE.set(false);
     way.set_open(loopback(1));
     assert_eq!(sock.send_to(b"ab", to).await.unwrap(), 2);
 }

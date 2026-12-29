@@ -116,9 +116,7 @@ impl ListenerOptions {
         #[cfg(not(feature = "utp"))]
         let _ = (parent_span, cancellation_token);
 
-        let way = bind_device
-            .map(|bd| bd.way().any())
-            .unwrap_or_default();
+        let way = bind_device.map(|bd| bd.way().any()).unwrap_or_default();
         let number = way.number();
 
         let mut listen_addr = if self.ipv4_only {
