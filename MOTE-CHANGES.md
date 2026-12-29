@@ -48,7 +48,7 @@ In short:
   for what only that peer has until another stream opened.
 - A peer that had nothing for us is asked at once when it says it has more (a Have or a Bitfield), and one we stayed connected
   to is asked at once when a selection or a stream needs it. Upstream such a peer looks again only every 5 seconds.
-  What a peer says it has starts a look at most every 200 ms.
+  What a peer says it has starts a look at most every 200 ms, and a piece we have starts none.
 - `accepted_bytes`, for a torrent and for each peer: the bytes used, without those that came twice.
 
 - On Android only, the session's HTTP client checks certificates against Mozilla's roots

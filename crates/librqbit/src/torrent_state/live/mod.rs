@@ -1782,12 +1782,14 @@ impl PeerHandler {
     }
 
     fn on_have(&self, have: u32) {
-        self.state
+        let first = self
+            .state
             .peers
             .with_live_mut(self.addr, "on_have", |live| {
                 // If bitfield wasn't allocated yet, let's do it. Some clients start empty so they never
                 // send bitfields.
-                if live.bitfield.is_empty() {
+                let first = live.bitfield.is_empty();
+                if first {
                     live.bitfield = make_piece_bitfield(&self.state.lengths);
                 }
                 match live.bitfield.get_mut(have as usize) {
@@ -1800,7 +1802,7 @@ impl PeerHandler {
                             "received have {} out of range",
                             have
                         );
-                        return;
+                        return first;
                     }
                 };
                 trace!("updated bitfield with have={}", have);
@@ -1810,8 +1812,22 @@ impl PeerHandler {
                 if live.seeder {
                     debug!("peer has full torrent");
                 }
+                first
             });
-        self.on_bitfield_notify.notify_waiters();
+        // The first ends wait_for_bitfield. After that a piece we have, or none of the torrent, is nothing to look for.
+        let wanted = self
+            .state
+            .lengths
+            .validate_piece_index(have)
+            .is_some_and(|p| {
+                self.state
+                    .lock_read("on_have")
+                    .get_chunks()
+                    .is_ok_and(|c| !c.is_piece_have(p))
+            });
+        if first == Some(true) || wanted {
+            self.on_bitfield_notify.notify_waiters();
+        }
     }
 
     fn on_bitfield(&self, bitfield: ByteBufOwned) -> anyhow::Result<()> {
