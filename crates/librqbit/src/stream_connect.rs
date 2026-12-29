@@ -231,15 +231,16 @@ impl StreamConnector {
         self.way.ready().await;
     }
 
-    /// `Error::Shut` says nothing about the peer: wait for `ready` and dial again.
+    /// `Error::Shut` says nothing about the peer: wait for `ready` and dial again. The number is the one the way out
+    /// had for the whole dial.
     pub async fn connect(
         &self,
         addr: SocketAddr,
-    ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
-        self.way
-            .once(self.connect_while_open(addr))
-            .await
-            .map_err(|_| Error::Shut)?
+    ) -> Result<(u64, ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
+        let n = self.way.now().map_err(|_| Error::Shut)?;
+        let dial = self.way.race(n, self.connect_while_open(addr));
+        let (kind, read, write) = dial.await.map_err(|_| Error::Shut)??;
+        Ok((n, kind, read, write))
     }
 
     async fn connect_while_open(

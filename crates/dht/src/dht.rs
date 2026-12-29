@@ -1018,6 +1018,17 @@ fn is_datagram_error(e: &std::io::Error) -> bool {
         )
 }
 
+/// Every name goes through here, so that a test can count them.
+async fn lookup(name: &str) -> std::io::Result<impl Iterator<Item = SocketAddr>> {
+    #[cfg(test)]
+    LOOKUPS.set(LOOKUPS.get() + 1);
+    tokio::net::lookup_host(name).await
+}
+
+// Of one thread, as each of the tests that read it has.
+#[cfg(test)]
+thread_local!(static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 impl DhtWorker {
     fn on_send_error(&self, tid: u16, addr: SocketAddr, err: crate::Error) {
         if let Some((_, OutstandingRequest { done })) =
@@ -1028,7 +1039,7 @@ impl DhtWorker {
     }
 
     async fn bootstrap_hostname(&self, hostname: &str) -> crate::Result<()> {
-        let addrs = tokio::net::lookup_host(hostname)
+        let addrs = lookup(hostname)
             .await
             .map_err(|err| Error::lookup(hostname, err))?
             .collect::<Vec<_>>();

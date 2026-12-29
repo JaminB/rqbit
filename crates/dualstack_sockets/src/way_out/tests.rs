@@ -134,6 +134,29 @@ async fn a_socket_that_could_not_be_tied_is_mute() {
     assert!(matches!(r, Err(Error::BindDeviceInvalid)), "{r:?}");
 }
 
+/// Applied in full or not at all.
+#[tokio::test]
+async fn an_adapter_is_tied_to_on_linux_only() {
+    let name = crate::bind_device::tests::find_localhost_name();
+    let way = WayOut::open(Tie::Device {
+        name,
+        v4: Ipv4Addr::LOCALHOST,
+        v6: None,
+        seen: 1,
+    });
+    let (sock, at) = (socket(&way), listener());
+    let sent = every_send(&sock, at.local_addr().unwrap()).await;
+    if cfg!(any(windows, target_os = "macos")) {
+        assert_all_shut(sent);
+        assert_silent(&at).await;
+    } else {
+        for sent in sent {
+            assert_eq!(sent.unwrap(), 2);
+        }
+        assert_hears(&at, 3).await;
+    }
+}
+
 #[tokio::test]
 async fn no_connect_while_shut() {
     let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();

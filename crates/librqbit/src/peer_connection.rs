@@ -238,10 +238,18 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let mut now = Instant::now();
-        let (ckind, mut read, mut write): (_, BoxAsyncReadVectored, BoxAsyncWrite) = match pipe {
+        // `_way`: the number the way out had for the dial, for whoever ends the connection at a change. A peer in this
+        // process has none.
+        let (_way, ckind, mut read, mut write): (
+            Option<u64>,
+            _,
+            BoxAsyncReadVectored,
+            BoxAsyncWrite,
+        ) = match pipe {
             Some(pipe) => {
                 let (r, w) = tokio::io::split(pipe);
                 (
+                    None,
                     ConnectionKind::Local,
                     Box::new(r.into_vectored_compat()),
                     Box::new(w),
@@ -258,7 +266,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 )
                 .await;
                 if !matches!(connected, Err(Error::Shut)) {
-                    break connected?;
+                    let (way, kind, read, write) = connected?;
+                    break (Some(way), kind, read, write);
                 }
             },
         };

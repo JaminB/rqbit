@@ -814,6 +814,13 @@ impl Session {
                     crate::mozilla_roots::client_config().context("error configuring TLS")?,
                 );
 
+                // An idle connection would go on telling a tracker that we are there while the way out is shut.
+                let builder = if opts.way_out.is_some() {
+                    builder.pool_max_idle_per_host(0)
+                } else {
+                    builder
+                };
+
                 builder
                     .user_agent(&client_name_and_version)
                     .build()
