@@ -367,6 +367,32 @@ async fn no_group_under_a_tie() {
     }
 }
 
+/// The system would go on sending it for minutes after the connection's end.
+#[tokio::test]
+async fn what_is_not_sent_yet_is_thrown_away_after_a_change() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for change in [false, true] {
+        let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
+        let way = WayOut::open(Tie::None);
+        let stream = connect(&way, tcp.local_addr().unwrap()).await.unwrap();
+        let (read, mut write) = crate::split_tcp(stream, &way.any(), way.number());
+        let (mut far, _) = tcp.accept().await.unwrap();
+        // Until nothing more fits, as the other side does not read.
+        let mut written = 0;
+        while let Ok(n) = timeout(SILENT, write.write(&[7; 65536])).await {
+            written += n.unwrap();
+        }
+        if change {
+            way.set_shut();
+        }
+        drop((read, write));
+        let mut got = vec![];
+        let end = far.read_to_end(&mut got).await;
+        let all = end.is_ok() && got.len() == written;
+        assert_eq!(all, !change, "{} of {written}, {end:?}", got.len());
+    }
+}
+
 #[tokio::test]
 async fn no_connect_while_shut() {
     let tcp = tokio::net::TcpListener::bind(LOCAL).await.unwrap();

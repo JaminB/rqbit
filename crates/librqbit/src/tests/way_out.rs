@@ -11,10 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use librqbit_core::hash_id::Id20;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
     time::{sleep, timeout},
 };
 
@@ -435,6 +436,185 @@ async fn a_peer_waits_25_hours_for_the_opening() {
     );
     way.set_open(Tie::None);
     timeout(SOON, peer.accept()).await.unwrap().unwrap();
+}
+
+/// A session with a listener and nothing else, and its torrent once it is live.
+async fn listening(
+    world: &World,
+    way: &WayOut,
+    initial_peers: Vec<SocketAddr>,
+) -> (Arc<Session>, crate::ManagedTorrentHandle) {
+    let options = SessionOptions {
+        dht: None,
+        disable_local_service_discovery: true,
+        disable_trackers: true,
+        listen: Some(ListenerOptions {
+            listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..Default::default()
+        }),
+        way_out: Some(way.clone()),
+        ..Default::default()
+    };
+    let session = Session::new_with_opts(world.dir.path().join("files"), options)
+        .await
+        .unwrap();
+    let options = AddTorrentOptions {
+        initial_peers: Some(initial_peers),
+        ..Default::default()
+    };
+    let torrent = session
+        .add_torrent(AddTorrent::from_bytes(world.torrent.clone()), Some(options))
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    timeout(SOON, async {
+        while torrent.live().is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (session, torrent)
+}
+
+/// Says who it is, and hears who the other one is.
+async fn shake_hands(stream: &mut TcpStream, info_hash: Id20) {
+    let mut hello = b"\x13BitTorrent protocol\0\0\0\0\0\0\0\0".to_vec();
+    hello.extend(info_hash.0);
+    hello.extend(b"-XX0000-abcdefghijkl");
+    stream.write_all(&hello).await.unwrap();
+    let mut heard = [0; 68];
+    let read = stream.read_exact(&mut heard);
+    timeout(SOON, read).await.unwrap().unwrap();
+    assert_eq!(heard[28..48], info_hash.0);
+}
+
+async fn ends_within_a_second(stream: &mut TcpStream) {
+    let end = async { while let Ok(1..) = stream.read(&mut [0; 4096]).await {} };
+    timeout(Duration::from_secs(1), end).await.expect("goes on");
+}
+
+/// Opened again the peer is dialled at once: being cut is no failure of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn shut_cuts_a_dialled_peer_within_a_second() {
+    let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let world = World::new().await;
+    let way = WayOut::open(Tie::None);
+    let (session, torrent) = listening(&world, &way, vec![peer.local_addr().unwrap()]).await;
+    for _ in 0..3 {
+        let (mut stream, _) = timeout(Duration::from_secs(5), peer.accept())
+            .await
+            .expect("not dialled")
+            .unwrap();
+        shake_hands(&mut stream, torrent.info_hash()).await;
+        way.set_shut();
+        ends_within_a_second(&mut stream).await;
+        let again = timeout(Duration::from_secs(2), peer.accept()).await;
+        assert!(again.is_err(), "dialled while shut");
+        way.set_open(Tie::None);
+    }
+    session.stop().await;
+}
+
+/// And nobody is answered until the opening, then at the same port as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn shut_cuts_a_caller_within_a_second() {
+    let world = World::new().await;
+    let way = WayOut::open(Tie::None);
+    let (session, torrent) = listening(&world, &way, vec![]).await;
+    let addr = session.listen_addr().unwrap();
+    for _ in 0..2 {
+        let call = async {
+            loop {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => break stream,
+                    Err(_) => sleep(Duration::from_millis(20)).await,
+                }
+            }
+        };
+        let mut stream = timeout(SOON, call).await.unwrap();
+        shake_hands(&mut stream, torrent.info_hash()).await;
+        // One that has said nothing yet.
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        way.set_shut();
+        ends_within_a_second(&mut stream).await;
+        ends_within_a_second(&mut silent).await;
+        sleep(Duration::from_millis(200)).await;
+        TcpStream::connect(addr).await.expect_err("answered");
+        way.set_open(Tie::None);
+    }
+    session.stop().await;
+}
+
+/// The port is known all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_made_shut_answers_no_caller() {
+    let world = World::new().await;
+    let way = WayOut::shut(Tie::Pending);
+    let (session, torrent) = listening(&world, &way, vec![]).await;
+    let addr = session.listen_addr().unwrap();
+    assert_ne!(addr.port(), 0);
+    sleep(Duration::from_millis(200)).await;
+    TcpStream::connect(addr).await.expect_err("answered");
+    way.set_open(Tie::None);
+    sleep(Duration::from_millis(500)).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    shake_hands(&mut stream, torrent.info_hash()).await;
+    session.stop().await;
+}
+
+/// Nor anything else, also not as the session ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_stopped_announce_after_shut() {
+    let world = World::new().await;
+    let way = WayOut::open(Tie::None);
+    let session = world.session(&way, false).await;
+    world.add(&session).await;
+    timeout(SOON, async {
+        while [&world.udp_tracker, &world.http_tracker, &world.peer]
+            .iter()
+            .any(|h| h.times() == 0)
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{:?}", world.heard()));
+    way.set_shut();
+    // What was on its way.
+    sleep(Duration::from_millis(200)).await;
+    let before = world.heard();
+    sleep(Duration::from_secs(3)).await;
+    session.stop().await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(world.heard(), before);
+}
+
+/// Whatever is half written when its peer is cut: every byte arrives, and is right.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_cut_twenty_times_completes() {
+    let files = create_default_random_dir_with_torrents(1, 32 * 1024 * 1024, Some("way_out"));
+    let torrent = create_torrent(files.path(), Default::default(), &BlockingSpawner::new(1))
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap();
+    let from = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|free| free.local_addr())
+        .unwrap();
+    let _seeder = seeder(files.path(), &torrent, from).await;
+    let way = WayOut::open(Tie::None);
+    let cut = async {
+        for _ in 0..20 {
+            sleep(Duration::from_millis(30)).await;
+            way.set_shut();
+            sleep(Duration::from_millis(10)).await;
+            way.set_open(Tie::None);
+        }
+    };
+    tokio::join!(cut, download(&torrent, from, Some(way.clone())));
 }
 
 /// From adding the torrent to its last byte.

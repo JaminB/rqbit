@@ -63,7 +63,7 @@ With no stream waiting and no local peer, downloads behave as upstream.
 e2f221ca745c25c7790abb593ed260ce5a499fa1): `src`, `LICENSE`, `README.md`, and its `Cargo.toml` as the author wrote it.
 Its own lock file, workflow and `.gitignore` are left out. It came in unchanged; what was changed since says so in its first
 line: `bind_device.rs`, `connect.rs`, `error.rs`, `lib.rs`, `multicast.rs`, `socket.rs`, `traits.rs` and `Cargo.toml`, and
-`adapter.rs` and `way_out.rs` are new.
+`adapter.rs`, `cut.rs` and `way_out.rs` are new.
 
 `librqbit-utp` asks crates.io for the same crate, so the workspace also names it under `[patch.crates-io]`. That does
 not reach a program that takes librqbit from here: it has to patch the crate itself, from the same commit, or its lock
@@ -77,8 +77,10 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 
 - Shut is a wait, not a failure: no back-off grows, no DHT node counts as bad, nothing is a warning. At each opening
   the bootstrap, the announces and the peers begin anew.
-- What is under way when it is shut is dropped: a dial, a tracker's answer, a DHT query. Closing a connection sends its last
-  packet (FIN or RST) after the shut, and a name being looked up as the way is shut may still be asked for some seconds.
+- What is under way when it is shut is dropped: a dial, a tracker's answer, a DHT query, and every connection to a peer,
+  dialled or accepted, directly or through the proxy. So it is at every change, also from open to open. A dialled peer is dialled
+  anew at the opening, at once and without a failure counted.
+- What the system has not sent yet of such a connection is thrown away. Closing it sends one last packet (RST) after the shut, and a name being looked up as the way is shut may still be asked for some seconds.
 - No connection to a tracker is kept after its answer.
 - The way out also has a tie, `Tie`: any adapter, a certain one, or one not known yet. Each socket remembers the tie it was
   made with and sends nothing while the way out has another one. Trackers over HTTP and the proxy are not asked under a tie
@@ -103,7 +105,9 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
 - `bind_device_name` works as before, and not together with `way_out`. A session refuses it on Windows as before, though the
   socket crate can do it there now: trackers over HTTP would go by any adapter.
 - A magnet added while it is shut waits for its peers without an end: its caller needs a way to give up.
-- Not covered yet: TCP connections that stand when it is shut. (Over uTP they end, since their next send fails.) And with a listener, callers are served as before.
+- While it is shut there is no TCP listener, so the system answers no caller. At the opening it is made again at the same
+  port, under the tie of then; if another program has taken the port, it is tried again every 10 seconds. The uTP socket stays and
+  answers nothing. A port that the router forwards by UPnP stays so until the router forgets it.
 
 Without `way_out` nothing is asked or waited for. Changed for this: `crates/dht`, `crates/tracker_comms`,
 `crates/librqbit_lsd`, the session, the connector and the peer connection of `crates/librqbit`, and one field in

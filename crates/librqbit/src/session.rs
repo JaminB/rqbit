@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -23,7 +23,7 @@ use crate::{
     dht_utils::{ReadMetainfoResult, read_metainfo_from_peer_receiver},
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig},
-    listen::{Accept, ListenerOptions},
+    listen::{Accept, ListenerOptions, bind_tcp},
     merge_streams::merge_streams,
     peer_connection::PeerConnectionOptions,
     read_buf::ReadBuf,
@@ -637,6 +637,8 @@ pub(crate) struct CheckedIncomingConnection {
     pub writer: BoxAsyncWrite,
     pub read_buf: ReadBuf,
     pub handshake: Handshake,
+    /// The number the way out had as it was accepted.
+    pub way: u64,
 }
 
 struct InternalAddResult {
@@ -959,13 +961,16 @@ impl Session {
                 if let Some(tcp) = listen.tcp_socket.take() {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;
+                    let (addr, ipv4_only) = (listen.addr, listen.ipv4_only);
+                    let device = bind_device.clone();
+                    let again = move || bind_tcp(addr, ipv4_only, device.as_ref());
                     session.spawn(
                         debug_span!(parent: session.rs(), "tcp_listen", addr = ?listen.addr),
                         "tcp_listen",
                         {
                             let this = session.clone();
                             async move {
-                                this.task_listener(tcp, max_pending_incoming_handshake_checks)
+                                this.task_listener(tcp, again, max_pending_incoming_handshake_checks)
                                     .await
                             }
                         },
@@ -975,13 +980,16 @@ impl Session {
                 if let Some(utp) = listen.utp_socket.take() {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;
+                    // It is dialled from too, and mute while shut.
+                    let same = utp.clone();
+                    let again = move || Ok(same.clone());
                     session.spawn(
                         debug_span!(parent: session.rs(), "utp_listen", addr = ?listen.addr),
                         "utp_listen",
                         {
                             let this = session.clone();
                             async move {
-                                this.task_listener(utp, max_pending_incoming_handshake_checks)
+                                this.task_listener(utp, again, max_pending_incoming_handshake_checks)
                                     .await
                             }
                         },
@@ -1055,6 +1063,7 @@ impl Session {
         kind: ConnectionKind,
         mut reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
+        way: u64,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
         let rwtimeout = self
             .peer_opts
@@ -1111,29 +1120,66 @@ impl Session {
                 kind,
                 handshake: h,
                 read_buf,
+                way,
             },
         ))
     }
 
+    /// While the way out is shut there is no listener, since the system would answer its callers. `again` makes the next
+    /// one, under the tie of then.
     async fn task_listener<A: Accept>(
         self: Arc<Self>,
-        l: A,
+        first: A,
+        again: impl Fn() -> anyhow::Result<A>,
         max_pending_incoming_handshake_checks: usize,
     ) -> anyhow::Result<()> {
-        let mut futs = FuturesUnordered::new();
+        let way = self.connector.way().clone();
         let session = Arc::downgrade(&self);
         drop(self);
 
+        let mut first = Some(first);
+        loop {
+            if way.now().is_err() {
+                first = None;
+            }
+            let n = way.ready().await;
+            let l = match first.take().map_or_else(&again, Ok) {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!("error listening again: {e:#}");
+                    let _ = way
+                        .race(n, tokio::time::sleep(Duration::from_secs(10)))
+                        .await;
+                    continue;
+                }
+            };
+            let accepting =
+                Self::accept_peers(&session, &l, &way, n, max_pending_incoming_handshake_checks);
+            if let Ok(ended) = way.race(n, accepting).await {
+                return ended;
+            }
+        }
+    }
+
+    async fn accept_peers<A: Accept>(
+        session: &Weak<Self>,
+        l: &A,
+        way: &Tied,
+        n: u64,
+        max_pending_incoming_handshake_checks: usize,
+    ) -> anyhow::Result<()> {
+        let mut futs = FuturesUnordered::new();
+
         loop {
             tokio::select! {
-                r = l.accept(), if futs.len() < max_pending_incoming_handshake_checks => {
+                r = l.accept(way, n), if futs.len() < max_pending_incoming_handshake_checks => {
                     match r {
                         Ok((addr, (read, write))) => {
                             trace!("accepted connection from {addr}");
                             let session = session.upgrade().context("session is dead")?;
                             let span = debug_span!(parent: session.rs(), "incoming", addr=%addr);
                             futs.push(
-                                session.check_incoming_connection(addr, A::KIND, Box::new(read), Box::new(write))
+                                session.check_incoming_connection(addr, A::KIND, Box::new(read), Box::new(write), n)
                                     .map_err(|e| {
                                         debug!("error checking incoming connection: {e:#}");
                                         e

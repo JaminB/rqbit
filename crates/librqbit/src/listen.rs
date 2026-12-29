@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: uTP and UPnP as features.
+// Modified by JaminB, 2026: uTP and UPnP as features, and a TCP listener that can be made again.
 
 use std::{
     net::{Ipv6Addr, SocketAddr},
@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Context;
-use librqbit_dualstack_sockets::{BindDevice, BindOpts, TcpListener};
+use librqbit_dualstack_sockets::{BindDevice, BindOpts, TcpListener, Tied, split_tcp};
 #[cfg(feature = "utp")]
 use librqbit_utp::UtpSocketUdpOpts;
 use tokio::io::AsyncWrite;
@@ -17,8 +17,22 @@ use crate::{
     stream_connect::ConnectionKind, utp::UtpSocketUdp, vectored_traits::AsyncReadVectored,
 };
 
+pub(crate) fn bind_tcp(
+    addr: SocketAddr,
+    ipv4_only: bool,
+    device: Option<&BindDevice>,
+) -> anyhow::Result<TcpListener> {
+    let opts = BindOpts {
+        request_dualstack: !ipv4_only,
+        reuseport: false,
+        device,
+    };
+    TcpListener::bind_tcp(addr, opts).context("error starting TCP listener")
+}
+
 pub(crate) struct ListenResult {
     pub tcp_socket: Option<TcpListener>,
+    pub ipv4_only: bool,
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     #[cfg_attr(not(feature = "upnp"), allow(dead_code))]
     pub enable_upnp_port_forwarding: bool,
@@ -111,16 +125,9 @@ impl ListenerOptions {
         };
 
         let tcp_socket = if self.mode.tcp_enabled() {
-            let listener = TcpListener::bind_tcp(
-                listen_addr,
-                BindOpts {
-                    request_dualstack: !self.ipv4_only,
-                    reuseport: false,
-                    device: bind_device,
-                },
-            )
-            .context("error starting TCP listener")?;
-            listen_addr = listener.bind_addr();
+            let listener = bind_tcp(listen_addr, self.ipv4_only, bind_device)?;
+            // The address stays the one asked for: that of a mute socket is loopback.
+            listen_addr.set_port(listener.bind_addr().port());
             info!(
                 "Listening on TCP {:?} for incoming peer connections",
                 listen_addr
@@ -142,7 +149,7 @@ impl ListenerOptions {
             .await;
             match bind_result {
                 Ok(sock) => {
-                    listen_addr = sock.bind_addr();
+                    listen_addr.set_port(sock.bind_addr().port());
                     info!(
                         "Listening on UDP {:?} for incoming uTP peer connections",
                         listen_addr
@@ -171,6 +178,7 @@ impl ListenerOptions {
         };
         Ok(ListenResult {
             tcp_socket,
+            ipv4_only: self.ipv4_only,
             utp_socket,
             announce_port,
             addr: listen_addr,
@@ -183,8 +191,11 @@ impl ListenerOptions {
 pub(crate) trait Accept {
     const KIND: ConnectionKind;
 
+    /// `n`: the number of `way` before it was called.
     async fn accept(
         &self,
+        way: &Tied,
+        n: u64,
     ) -> anyhow::Result<(
         SocketAddr,
         (
@@ -198,6 +209,8 @@ impl Accept for TcpListener {
     const KIND: ConnectionKind = ConnectionKind::Tcp;
     async fn accept(
         &self,
+        way: &Tied,
+        n: u64,
     ) -> anyhow::Result<(
         SocketAddr,
         (
@@ -206,7 +219,7 @@ impl Accept for TcpListener {
         ),
     )> {
         let (stream, addr) = self.accept().await.context("error accepting TCP")?;
-        let (read, write) = stream.into_split();
+        let (read, write) = split_tcp(stream, way, n);
         Ok((addr, (read, write)))
     }
 }
@@ -216,6 +229,8 @@ impl Accept for Arc<UtpSocketUdp> {
     const KIND: ConnectionKind = ConnectionKind::Utp;
     async fn accept(
         &self,
+        _: &Tied,
+        _: u64,
     ) -> anyhow::Result<(
         SocketAddr,
         (
