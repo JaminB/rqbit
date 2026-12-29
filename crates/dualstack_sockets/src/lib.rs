@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+mod adapter;
 mod bind_device;
 mod connect;
 mod error;

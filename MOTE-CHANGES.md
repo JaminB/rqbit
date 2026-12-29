@@ -63,7 +63,7 @@ With no stream waiting and no local peer, downloads behave as upstream.
 e2f221ca745c25c7790abb593ed260ce5a499fa1): `src`, `LICENSE`, `README.md`, and its `Cargo.toml` as the author wrote it.
 Its own lock file, workflow and `.gitignore` are left out. It came in unchanged; what was changed since says so in its first
 line: `bind_device.rs`, `connect.rs`, `error.rs`, `lib.rs`, `multicast.rs`, `socket.rs`, `traits.rs` and `Cargo.toml`, and
-`way_out.rs` is new.
+`adapter.rs` and `way_out.rs` are new.
 
 `librqbit-utp` asks crates.io for the same crate, so the workspace also names it under `[patch.crates-io]`. That does
 not reach a program that takes librqbit from here: it has to patch the crate itself, from the same commit, or its lock
@@ -81,16 +81,27 @@ proxy, no tracker, DHT node or local group is asked, and no name is looked up.
   packet (FIN or RST) after the shut, and a name being looked up as the way is shut may still be asked for some seconds.
 - No connection to a tracker is kept after its answer.
 - The way out also has a tie, `Tie`: any adapter, a certain one, or one not known yet. Each socket remembers the tie it was
-  made with and sends nothing while the way out has another one. Held to a certain adapter are so far only what
-  upstream's `bind_device_name` could hold: nothing on Windows and macOS, where such a socket stays mute. Trackers over HTTP and
-  the proxy are not asked under such a tie: `proxy_url` under a tie finds no peer and says nothing.
+  made with and sends nothing while the way out has another one. Trackers over HTTP and the proxy are not asked under a tie
+  to an adapter: `proxy_url` under such a tie finds no peer and says nothing.
+- Held to an adapter, on Windows, macOS and Linux, a socket is an IPv4 socket bound to the adapter's address and tied to the
+  adapter itself (`IP_UNICAST_IF`, `IP_BOUND_IF`, `SO_BINDTODEVICE`), whatever address was asked for. IPv6 destinations are refused. The
+  adapter's number is looked up by its name for each socket. A connection that turns out to have another address is closed and
+  counted (`WayOut::aside`): a VPN program or a firewall can turn one round.
+- A socket that cannot be held to its adapter, or whose adapter is not known yet, sends nothing for good and is bound to
+  loopback; so a listener made then is not reached from outside.
+- After an error the socket looks whether its adapter is still there under the same number, and if not it sends nothing any
+  more. A failed receive waits for the next change of the way out, or 5 seconds, and ends neither the DHT nor a loop.
+- Local discovery is for the home network: under a tie to an adapter, or to one not known yet, it joins no group and sends
+  nothing. Its list of adapters is read when its socket is made. So an adapter that comes up later, as a VPN's does, is not
+  joined, and a socket made anew after a change of the tie reads the list anew.
 - At an opening each torrent announces to each of its trackers at once, unless that tracker answered it less than a minute
   ago: then when the minute is over. An announce without an answer is repeated at once one time; the next within the same
   minute waits for the minute too.
 - A joined group is not left at a shut: the system may still tell the local router of it. Local discovery's searches and
   answers are not sent.
 - A torrent from a web address is refused while it is shut, and so is a session with a blocklist or an allowlist from one.
-- `bind_device_name` works as before, and not together with `way_out`.
+- `bind_device_name` works as before, and not together with `way_out`. A session refuses it on Windows as before, though the
+  socket crate can do it there now: trackers over HTTP would go by any adapter.
 - A magnet added while it is shut waits for its peers without an end: its caller needs a way to give up.
 - Not covered yet: TCP connections that stand when it is shut. (Over uTP they end, since their next send fails.) And with a listener, callers are served as before.
 

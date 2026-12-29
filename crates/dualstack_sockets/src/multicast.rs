@@ -1,4 +1,4 @@
-// Modified by JaminB, 2026: joins its groups only while there is a way out.
+// Modified by JaminB, 2026: joins its groups only while there is a way out, and none under a tie.
 
 #[cfg(test)]
 mod tests;
@@ -16,7 +16,7 @@ use tokio::sync::OnceCell;
 use tracing::{debug, trace};
 
 use crate::{
-    BindDevice, BindOpts, Error, Tied, UdpSocket,
+    BindDevice, BindOpts, Error, Tie, Tied, UdpSocket, WayOut,
     addr::{Ipv6AddrExt, WithScopeId},
 };
 
@@ -41,6 +41,13 @@ impl MulticastUdpSocket {
         ipv6_link_local_addr: Option<SocketAddrV6>,
         bind_device: Option<&BindDevice>,
     ) -> crate::Result<Self> {
+        // A search in the group would tell the far side of a VPN what is looked for, and a socket bound to the adapter's
+        // address hears no group on most systems. So this one is mute for good.
+        let mute = WayOut::shut(Tie::Pending).into();
+        let bind_device = match bind_device {
+            Some(bd) if bd.way().tie() != Tie::None => Some(&mute),
+            bd => bd,
+        };
         if let Some(ll) = ipv6_link_local_addr
             && !ll.ip().is_link_local_mcast()
         {

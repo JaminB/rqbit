@@ -47,7 +47,9 @@ impl PollSendToVectored for crate::UdpSocket {
             Ok(open) => open,
             Err(e) => return Poll::Ready(Err(e)),
         };
-        let target = self.convert_addr_for_send(target);
-        self.socket().poll_send_to_vectored(cx, bufs, target)
+        let target = self.convert_addr_for_send(target)?;
+        self.socket()
+            .poll_send_to_vectored(cx, bufs, target)
+            .map(|r| self.sent(r))
     }
 }
